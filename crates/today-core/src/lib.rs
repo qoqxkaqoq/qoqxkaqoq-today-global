@@ -49,7 +49,7 @@ fn metadata_with_context(region: Region, context_window: i64) -> Value {
     attach(
         metadata,
         vec![
-            class("auth", &[401, 403], &[errors::CREDENTIAL_EXPIRED]),
+            class("auth", &[401], &[errors::CREDENTIAL_EXPIRED]),
             class("rate_limit", &[429], &[]),
             class("quota", &[402], &[]),
         ],

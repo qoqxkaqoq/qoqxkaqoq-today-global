@@ -10,7 +10,7 @@ sha2 = "0.10"
 
 [package]
 name = "qoqxkaqoq-today-global"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 authors = ["qoqxkaqoq"]
 license = "AGPL-3.0-only"

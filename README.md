@@ -42,6 +42,26 @@ node scripts/verify.mjs dist/<id>-<version>-wasm32-unknown-unknown.zip
 
 ## 更新记录
 
+### 0.1.3
+
+- 修复国际站报 403「You do not have permission to perform this action.」：
+  - 请求头对齐线上官方网页端：`X-Client-Capabilities` 完整声明（含
+    `pricing.model_options.v2`），API 请求附带 `Origin` / `Referer`。
+    未声明 `pricing.model_options.v2` 时 `/v1/pricing/status` 只回 v1 占位目录。
+  - 恢复国际站 `/v1/model-services/catalog` 与 `/v1/model-services/selection`
+    （此前 0.1.2 因缺能力头拿到 503 而误判废弃，改走免费账号无权访问的
+    `PUT /v1/pricing/model-option` 才导致 403）。`model-services` 失败时回退
+    带 v2 能力头的 pricing 目录；官方目录过滤 `mode.*` 等非模型选项。
+  - 修复 `PUT /v1/model-services/selection` 漏发 `Content-Type: application/json`。
+  - 区分「凭据失效」与「权限/套餐拒绝」：权限类 403（如 `permission denied`、
+    `auth.forbidden`）不再误判为 `token_expired` / `CREDENTIAL_EXPIRED`，不触发
+    误续期或换号；切档的权限/可用性失败保持尽力而为，不阻断主会话对话。
+  - 修正会话标识与轮询：不再把 `threadId` 冒充 `conversationId` 拼入
+    `?conversationId=`（会触发对象权限 403）。首次/无真实会话 ID 时走主会话
+    `isMainChat: true` 发送与 `?isMainChat=true` 拉取，按 `originClientMessageId`
+    或 `threadId` 匹配回复，并自动回填真实 `conversationId` 供后续轮次精确复用。
+  - 上游错误解析兼容 DRF 风格 `{"detail": ...}` 字段。
+
 ### 0.1.2
 
 - 修复国际站对话报 502「Today AI 未返回会话标识」：today.ai 网页端新版

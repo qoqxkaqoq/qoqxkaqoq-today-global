@@ -19,6 +19,7 @@ pub fn message(body: &Value) -> String {
         body.pointer("/error/message"),
         body.get("message"),
         body.get("msg"),
+        body.get("detail"),
         body.get("error"),
         body.pointer("/data/message"),
         body.pointer("/data/error/message"),
@@ -105,10 +106,56 @@ fn prefixed(region: Region, status: u16, raw: &str) -> String {
     format!("{prefix}{}", rest.chars().take(1024).collect::<String>())
 }
 
+/// 区分「凭据失效」与「已登录但权限/套餐拒绝」。
+///
+/// 上游 403 可能是权限策略拒绝（如 `You do not have permission to perform this action.`
+/// 或 `auth.forbidden`：套餐无权切某档、接口对客户端等级受限），此时 token 依然有效，
+/// 绝不能当成 token 过期去续期、换号或阻断后续主会话对话。
+fn token_rejected(status: u16, body: &Value, raw: &str) -> bool {
+    if status == 401 {
+        return true;
+    }
+    if status != 403 {
+        return false;
+    }
+    let code = safe_code(body).to_ascii_lowercase();
+    let lower = raw.to_ascii_lowercase();
+    if ["permission", "forbidden", "not have permission"]
+        .iter()
+        .any(|marker| lower.contains(marker) || code.contains(marker))
+    {
+        return false;
+    }
+    [
+        "token_expired",
+        "token_invalid",
+        "invalid_token",
+        "session_expired",
+        "session_invalid",
+        "credential_expired",
+    ]
+    .iter()
+    .any(|marker| code.contains(marker))
+        || [
+            "token expired",
+            "token is expired",
+            "expired token",
+            "invalid token",
+            "token invalid",
+            "invalid authorization",
+            "missing or invalid authorization",
+            "session expired",
+            "session is invalid",
+            "authentication credentials were not provided",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
 pub fn classify(region: Region, status: u16, body: &Value) -> Value {
     let raw = message(body);
     let code = upstream_code(body);
-    let (kind, mapped) = if matches!(status, 401 | 403) {
+    let (kind, mapped) = if token_rejected(status, body, &raw) {
         ("token_expired", status)
     } else if status == 429 {
         ("quota_limited", 429)
@@ -118,7 +165,7 @@ pub fn classify(region: Region, status: u16, body: &Value) -> Value {
         (
             "fatal",
             match status {
-                400 | 404 | 408 | 409 | 413 | 422 => status,
+                400 | 403 | 404 | 408 | 409 | 413 | 422 => status,
                 500..=599 => status,
                 _ => 502,
             },
@@ -143,6 +190,7 @@ pub fn http_error(region: Region, status: u16, body: &Value) -> Error {
         Some("token_expired") => "authentication_error",
         Some("quota_limited") if mapped == 402 => "payment_required",
         Some("quota_limited") => "rate_limit_error",
+        _ if mapped == 403 => "permission_denied",
         _ if mapped == 400 || mapped == 422 => "invalid_request_error",
         _ if mapped == 404 => "not_found",
         _ if mapped == 413 => "request_too_large",
@@ -184,7 +232,7 @@ pub fn redact(error: &mut Error, secrets: &[&str]) {
 }
 
 pub fn is_auth_failure(error: &Error) -> bool {
-    matches!(error.status, Some(401 | 403)) || error.code.as_deref() == Some(CREDENTIAL_EXPIRED)
+    matches!(error.status, Some(401)) || error.code.as_deref() == Some(CREDENTIAL_EXPIRED)
 }
 
 /// 宿主侧失败（超时、中止、能力被拒）需要单独处理，不能当作上游业务错误。
@@ -226,13 +274,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auth_statuses_expire_the_token_before_any_wording() {
+    fn auth_statuses_expire_the_token_but_permission_403_does_not() {
         let body = json!({"message":"insufficient quota"});
         assert_eq!(classify(Region::Cn, 401, &body)["kind"], "token_expired");
-        let error = http_error(Region::Cn, 403, &json!({"code":"forbidden"}));
+
+        // 权限/套餐拒绝的 403：保持 403，不标 CREDENTIAL_EXPIRED，不视为鉴权失败。
+        let error = http_error(
+            Region::Global,
+            403,
+            &json!({"detail":"You do not have permission to perform this action."}),
+        );
         assert_eq!(error.status, Some(403));
-        assert_eq!(error.code.as_deref(), Some(CREDENTIAL_EXPIRED));
-        assert!(is_auth_failure(&error));
+        assert_eq!(error.code.as_deref(), Some("permission_denied"));
+        assert!(!is_auth_failure(&error));
+        assert!(error.message.contains("You do not have permission"));
+        assert_eq!(
+            classify(Region::Global, 403, &json!({"code":"auth.forbidden"}))["kind"],
+            "fatal"
+        );
+
+        // 明确 token 失效的 403 仍识别为凭据过期。
+        let expired = http_error(Region::Global, 403, &json!({"code":"auth.token_expired"}));
+        assert_eq!(expired.code.as_deref(), Some(CREDENTIAL_EXPIRED));
+        assert!(is_auth_failure(&expired));
+        let invalid = http_error(
+            Region::Global,
+            403,
+            &json!({"message":"Missing or invalid Authorization header"}),
+        );
+        assert!(is_auth_failure(&invalid));
     }
 
     #[test]

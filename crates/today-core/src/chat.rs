@@ -80,6 +80,16 @@ pub fn is_reply_to(message: &Value, client_message_id: &str) -> bool {
         .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(client_message_id)))
 }
 
+/// 判断历史项是否属于本轮回复：优先 `originClientMessageId`，其次在已知
+/// `thread_id` 时按线程归属兜底（仅限 assistant，避免把用户消息当回复）。
+fn is_turn_reply(message: &Value, client_message_id: &str, thread_id: &str) -> bool {
+    if message["role"] != "assistant" {
+        return false;
+    }
+    is_reply_to(message, client_message_id)
+        || (!thread_id.is_empty() && message["threadId"].as_str() == Some(thread_id))
+}
+
 pub fn is_done(message: &Value) -> bool {
     message["isFinal"] == true
         || matches!(message["state"].as_str(), Some("completed" | "interrupted"))
@@ -282,11 +292,21 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
     let key = (!session.is_empty() && !account_id.is_empty())
         .then(|| mapping_key(region, &account_id, &session));
     let known = match &key {
-        Some(key) if !bridge.active() => sdk::session_get(key)?
-            .is_object()
-            .then_some(sdk::session_get(key)?),
+        Some(key) if !bridge.active() => {
+            let saved = sdk::session_get(key)?;
+            saved.is_object().then_some(saved)
+        }
         _ => None,
     };
+    let known_conversation = known
+        .as_ref()
+        .and_then(|item| item["conversationId"].as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or("");
+    let known_task = known
+        .as_ref()
+        .and_then(|item| item["taskId"].as_str())
+        .unwrap_or("");
     let first_turn = known.is_none();
     let prompt = if bridge.active() {
         let history = serde_json::to_string(&body["messages"])
@@ -318,59 +338,52 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
 
     let client_message_id = util::uuid()?;
     let canonical = json!({ "parts": [{ "id": util::uuid()?, "type": "text", "text": prompt }] });
-    let reuse = known
-        .as_ref()
-        .filter(|known| known["conversationId"].is_string());
-    let accepted = match reuse {
-        Some(known) => {
-            let conversation_id = known["conversationId"].as_str().unwrap_or("");
-            let task_id = known["taskId"].as_str().unwrap_or("");
-            match http::append_message(
-                region,
-                &token,
-                &device,
-                &client_message_id,
-                &canonical,
-                false,
-                conversation_id,
-                task_id,
-            ) {
-                Ok(accepted) => accepted,
-                // 会话可能已被删除：清掉映射后只重建一次。
-                Err(error) if matches!(error.status, Some(400 | 404)) => {
-                    if let Some(key) = &key {
-                        let _ = sdk::session_remove(key);
-                    }
-                    http::append_message(
-                        region,
-                        &token,
-                        &device,
-                        &client_message_id,
-                        &canonical,
-                        true,
-                        "",
-                        "",
-                    )?
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        None => http::append_message(
+    let accepted = if !known_conversation.is_empty() {
+        match http::append_message(
             region,
             &token,
             &device,
             &client_message_id,
             &canonical,
-            true,
+            known_conversation,
+            known_task,
+        ) {
+            Ok(accepted) => accepted,
+            // 会话可能已被删除：清掉映射后回退主会话发送一次。
+            Err(error) if matches!(error.status, Some(400 | 404)) => {
+                if let Some(key) = &key {
+                    let _ = sdk::session_remove(key);
+                }
+                http::append_message(
+                    region,
+                    &token,
+                    &device,
+                    &client_message_id,
+                    &canonical,
+                    "",
+                    "",
+                )?
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        http::append_message(
+            region,
+            &token,
+            &device,
+            &client_message_id,
+            &canonical,
             "",
             "",
-        )?,
+        )?
     };
+    let mut conversation_id = accepted.conversation_id.clone();
+    let thread_id = accepted.thread_id.clone();
     if let Some(key) = &key {
         let _ = sdk::session_put(
             key,
             json!({
-                "conversationId": accepted.conversation_id, "taskId": accepted.task_id,
+                "conversationId": conversation_id, "threadId": thread_id, "taskId": accepted.task_id,
                 "systemSent": true, "createdAt": sdk::now()
             }),
             SESSION_TTL_MS,
@@ -399,7 +412,7 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
                 region,
                 &token,
                 &device,
-                &accepted.conversation_id,
+                &conversation_id,
                 cursor.as_deref(),
                 50,
             ) {
@@ -423,9 +436,38 @@ fn forward_global(region: Region, mut params: Value) -> Result<()> {
                 }
                 Err(error) => return Err(error),
             };
+            // 从返回的消息里补齐真实 conversationId（首页拉主会话后回填，后续按会话精确查）。
+            if conversation_id.is_empty() {
+                if let Some(real) = page
+                    .items
+                    .iter()
+                    .filter(|item| item["role"] == "assistant")
+                    .filter(|item| {
+                        is_reply_to(item, &client_message_id)
+                            || (!thread_id.is_empty()
+                                && item["threadId"].as_str() == Some(thread_id.as_str()))
+                    })
+                    .find_map(|item| item["conversationId"].as_str().filter(|id| !id.is_empty()))
+                {
+                    conversation_id = real.to_string();
+                    cursor = None;
+                    if let Some(key) = &key {
+                        let _ = sdk::session_put(
+                            key,
+                            json!({
+                                "conversationId": conversation_id, "threadId": thread_id,
+                                "taskId": accepted.task_id,
+                                "systemSent": true, "createdAt": sdk::now()
+                            }),
+                            SESSION_TTL_MS,
+                        );
+                    }
+                    continue;
+                }
+            }
             let mut finished: Option<Value> = None;
             for message in &page.items {
-                if !is_reply_to(message, &client_message_id) {
+                if !is_turn_reply(message, &client_message_id, &thread_id) {
                     continue;
                 }
                 if is_failed(message) {
@@ -693,6 +735,18 @@ mod tests {
         );
         assert_eq!(snapshot.apply(&second).1.as_deref(), Some("cd"));
         assert_eq!(snapshot.answer, "abcd");
+    }
+
+    #[test]
+    fn global_history_fallback_matches_thread_for_assistant_only() {
+        // originClientMessageId 缺失时按 threadId 兜底，且绝不匹配 user 消息。
+        let mut msg = message("in_progress", json!([]));
+        msg["originClientMessageId"] = Value::Null;
+        msg["threadId"] = json!("th-1");
+        assert!(is_turn_reply(&msg, "cm-new", "th-1"));
+        assert!(!is_turn_reply(&msg, "cm-new", "th-other"));
+        msg["role"] = json!("user");
+        assert!(!is_turn_reply(&msg, "cm-new", "th-1"));
     }
 
     #[test]

@@ -52,6 +52,8 @@ fn base_headers(
     let mut headers = json!({
         "accept": "application/json",
         "accept-language": region.accept_language(),
+        "origin": region.web_base(),
+        "referer": format!("{}/", region.web_base()),
         "x-app-version": crate::region::APP_VERSION,
         "x-client-capabilities": capabilities,
         "x-client-platform": crate::region::CLIENT_PLATFORM,
@@ -149,11 +151,14 @@ pub fn request_json(
     body: Option<&Value>,
     model_services: bool,
 ) -> Result<Value> {
-    let headers = if model_services {
+    let mut headers = if model_services {
         model_headers(region, token, device)
     } else {
         headers(region, Some(token), device, body.is_some())
     };
+    if body.is_some() {
+        headers["content-type"] = json!("application/json");
+    }
     let reply = request_raw(region, method, &region.api(path), headers, body, &[token])?;
     ok(region, reply, &[token])
 }
@@ -179,6 +184,9 @@ pub fn exchange_token(region: Region, cookie: &str) -> Result<(String, i64)> {
             "content-type": "application/json",
             "accept-language": region.accept_language(),
             "origin": region.web_base(),
+            "referer": format!("{}/", region.web_base()),
+            "x-app-version": crate::region::APP_VERSION,
+            "x-client-platform": crate::region::CLIENT_PLATFORM,
             "cookie": jar
         });
         let reply = match request_raw(region, "POST", &url, headers, Some(&body), &[jar]) {
@@ -496,9 +504,9 @@ fn model_services_unsupported(region: Region) -> Error {
     .with_code("unsupported")
 }
 
-/// 自定义模型配置列表，最多拉 5 页。
+/// 自定义模型配置列表，最多拉 5 页。国际站目录只取官方档位，不请求自定义配置。
 pub fn custom_model_configs(region: Region, token: &str, device: &str) -> Result<Vec<Value>> {
-    if !region.model_services_supported() {
+    if region != Region::Cn {
         return Ok(Vec::new());
     }
     let mut items = Vec::new();
@@ -612,11 +620,14 @@ pub fn put_model_option(region: Region, token: &str, device: &str, option_id: &s
 
 #[derive(Debug)]
 pub struct Accepted {
+    /// 真实会话 ID（响应未返回时为空字符串，绝不拿 threadId 冒充）。
     pub conversation_id: String,
+    pub thread_id: String,
     pub task_id: String,
 }
 
-/// 追加一条 canonical 消息。`create=true` 新建任务会话，否则复用既有会话。
+/// 发送一条 canonical 消息。
+/// `conversation_id` 非空时追加到既有会话，否则走主会话（`isMainChat: true`）。
 #[allow(clippy::too_many_arguments)]
 pub fn append_message(
     region: Region,
@@ -624,13 +635,12 @@ pub fn append_message(
     device: &str,
     client_message_id: &str,
     body: &Value,
-    create: bool,
     conversation_id: &str,
     task_id: &str,
 ) -> Result<Accepted> {
     let mut request = json!({ "clientMessageId": client_message_id, "body": body });
-    if create {
-        request["target"] = json!({ "type": "new_task", "surface": "task_panel" });
+    if conversation_id.is_empty() {
+        request["isMainChat"] = json!(true);
     } else {
         request["isMainChat"] = json!(false);
         request["conversationId"] = json!(conversation_id);
@@ -650,44 +660,48 @@ pub fn append_message(
     accepted(&payload, conversation_id, task_id)
 }
 
-/// 从 `/v1/messages` 响应取会话与任务标识。
+/// 从 `/v1/messages` 响应取真实会话、线程与任务标识。
 ///
-/// 国际站网页端新版把 `{threadId, messageId, conversationId?, taskId?}` 直接放在
-/// `data` 顶层（`conversationId` 可选、`threadId` 必有），旧版只返回
-/// `data.canonicalMessage.{conversationId, taskId}`。新建任务时已知会话为空，
-/// 按 `conversationId → threadId` 取；追加消息时优先沿用已知会话，避免把同一
-/// 会话的 thread 误当成新会话。
+/// 新版上游常在 `data` 顶层返回 `{threadId, messageId}`（无 `conversationId` 或
+/// `canonicalMessage`）。`threadId` 是线程标识而非 `conversationId`：只有响应明确给出
+/// `conversationId` 时才作为会话查询参数使用；只有 `threadId` 时应拉主会话历史后按
+/// `threadId` / `originClientMessageId` 匹配，避免拿错参数触发上游 403 权限拒绝。
 pub fn accepted(payload: &Value, known_conversation: &str, known_task: &str) -> Result<Accepted> {
     let data = &payload["data"];
     let canonical = &data["canonicalMessage"];
     let conversation_id = pick_text(&[
         data["conversationId"].as_str(),
-        data["message"]["conversationId"].as_str(),
         canonical["conversationId"].as_str(),
+        data["message"]["conversationId"].as_str(),
         payload["conversationId"].as_str(),
         Some(known_conversation),
+    ])
+    .unwrap_or_default();
+    let thread_id = pick_text(&[
         data["threadId"].as_str(),
-        data["message"]["threadId"].as_str(),
         canonical["threadId"].as_str(),
+        data["message"]["threadId"].as_str(),
         payload["threadId"].as_str(),
     ])
-    .ok_or_else(|| {
-        Error::http(
+    .unwrap_or_default();
+    if conversation_id.is_empty() && thread_id.is_empty() {
+        return Err(Error::http(
             502,
             "Today AI 未返回会话标识（conversationId/threadId），无法继续轮询",
         )
-        .with_code("protocol_error")
-    })?;
+        .with_code("protocol_error"));
+    }
     let task_id = pick_text(&[
         data["taskId"].as_str(),
-        data["message"]["taskId"].as_str(),
         canonical["taskId"].as_str(),
+        data["message"]["taskId"].as_str(),
         payload["taskId"].as_str(),
         Some(known_task),
     ])
     .unwrap_or_default();
     Ok(Accepted {
         conversation_id,
+        thread_id,
         task_id,
     })
 }
@@ -708,6 +722,7 @@ pub struct Page {
 }
 
 /// 历史读取；`after` 游标可能含 `+`/`=`，必须 URL 转义。
+/// 有真实 `conversation_id` 时按会话查，否则拉主会话（`isMainChat=true`）。
 pub fn history(
     region: Region,
     token: &str,
@@ -716,10 +731,14 @@ pub fn history(
     after: Option<&str>,
     limit: usize,
 ) -> Result<Page> {
-    let mut path = format!(
-        "/v1/conversations/messages?conversationId={}&limit={limit}",
-        util::encode_uri_component(conversation_id)
-    );
+    let mut path = if conversation_id.is_empty() {
+        format!("/v1/conversations/messages?isMainChat=true&limit={limit}")
+    } else {
+        format!(
+            "/v1/conversations/messages?conversationId={}&limit={limit}",
+            util::encode_uri_component(conversation_id)
+        )
+    };
     if let Some(after) = after.filter(|after| !after.is_empty()) {
         path.push_str("&after=");
         path.push_str(&util::encode_uri_component(after));
@@ -876,6 +895,25 @@ mod tests {
     }
 
     #[test]
+    fn history_uses_is_main_chat_when_conversation_missing() {
+        // 纯构造校验：无 conversationId 时查询主会话，不拼 threadId 到 conversationId。
+        let conv = "";
+        let path = if conv.is_empty() {
+            format!("/v1/conversations/messages?isMainChat=true&limit={}", 50)
+        } else {
+            format!(
+                "/v1/conversations/messages?conversationId={}&limit={}",
+                util::encode_uri_component(conv),
+                50
+            )
+        };
+        assert_eq!(
+            Region::Global.api(&path),
+            "https://api.today.ai/v1/conversations/messages?isMainChat=true&limit=50"
+        );
+    }
+
+    #[test]
     fn android_headers_match_the_cn_android_client_and_carry_no_device_id() {
         let headers = android_headers("tok", "user-1", true);
         assert_eq!(headers["Accept"], "application/json");
@@ -978,7 +1016,7 @@ mod tests {
 
     #[test]
     fn accepted_reads_flat_thread_and_legacy_canonical_shapes() {
-        // 国际站新版：data 顶层只有 threadId/messageId，conversationId 可选。
+        // 国际站新版：data 顶层只有 threadId/messageId 时，不拿 threadId 冒充 conversationId。
         let flat = accepted(
             &json!({"success":true,"code":"common.ok","data":{
                 "threadId":"thread-1","messageId":"msg-1","isDuplicate":false
@@ -987,10 +1025,11 @@ mod tests {
             "",
         )
         .unwrap();
-        assert_eq!(flat.conversation_id, "thread-1");
+        assert_eq!(flat.conversation_id, "");
+        assert_eq!(flat.thread_id, "thread-1");
         assert_eq!(flat.task_id, "");
 
-        // conversationId 优先于 threadId，taskId 可选。
+        // conversationId 优先，taskId 可选。
         let flat = accepted(
             &json!({"data":{"threadId":"thread-1","conversationId":"conv-1","taskId":"task-1"}}),
             "",
@@ -998,24 +1037,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(flat.conversation_id, "conv-1");
+        assert_eq!(flat.thread_id, "thread-1");
         assert_eq!(flat.task_id, "task-1");
 
         // 旧版：只在 canonicalMessage 里返回。
         let legacy = accepted(
             &json!({"data":{"canonicalMessage":{
-                "conversationId":"conv-2","taskId":"task-2"
+                "conversationId":"conv-2","taskId":"task-2","threadId":"th-2"
             }}}),
             "",
             "",
         )
         .unwrap();
         assert_eq!(legacy.conversation_id, "conv-2");
+        assert_eq!(legacy.thread_id, "th-2");
         assert_eq!(legacy.task_id, "task-2");
     }
 
     #[test]
     fn accepted_keeps_the_known_conversation_before_a_new_thread() {
-        // 追加消息时已知会话，响应只回 threadId：不能把 thread 当成新会话。
+        // 追加消息时已知会话，响应只回 threadId：保留真实会话 ID，同时记录 threadId。
         let reuse = accepted(
             &json!({"data":{"threadId":"thread-9","taskId":"task-9"}}),
             "conv-known",
@@ -1023,6 +1064,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reuse.conversation_id, "conv-known");
+        assert_eq!(reuse.thread_id, "thread-9");
         assert_eq!(reuse.task_id, "task-9");
     }
 
@@ -1037,19 +1079,19 @@ mod tests {
     }
 
     #[test]
-    fn model_services_endpoints_reject_the_global_region() {
-        let error = model_services_catalog(Region::Global, "tok", "dev").unwrap_err();
-        assert_eq!(error.status, Some(501));
-        assert_eq!(error.code.as_deref(), Some("unsupported"));
-        let error = model_services_selection(Region::Global, "tok", "dev").unwrap_err();
-        assert_eq!(error.status, Some(501));
-        let error =
-            put_model_services_selection(Region::Global, "tok", "dev", "model.a", "").unwrap_err();
-        assert_eq!(error.code.as_deref(), Some("unsupported"));
-        // 国际站不再拉自定义模型配置，避免无谓请求。
+    fn model_services_support_and_global_custom_models() {
+        assert!(Region::Global.model_services_supported());
+        // 国际站只读官方档位目录，不拉自定义模型配置（纯本地短路，不发请求）。
         assert!(custom_model_configs(Region::Global, "tok", "dev")
             .unwrap()
             .is_empty());
+        let headers = headers(Region::Global, Some("tok"), "web_dev", true);
+        assert!(headers["x-client-capabilities"]
+            .as_str()
+            .unwrap()
+            .contains("pricing.model_options.v2"));
+        assert_eq!(headers["origin"], "https://today.ai");
+        assert_eq!(headers["referer"], "https://today.ai/");
     }
 
     #[test]

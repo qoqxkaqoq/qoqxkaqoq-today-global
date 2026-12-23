@@ -130,7 +130,8 @@ pub fn from_model_services(
                 .or_else(|| item["id"].as_str())
                 .unwrap_or(""),
         );
-        if option_id.is_empty() || !seen_options.insert(option_id.clone()) {
+        // 官方目录只收 `model.*` 档位，忽略 `mode.fast` 等非模型选项。
+        if !option_id.starts_with("model.") || !seen_options.insert(option_id.clone()) {
             continue;
         }
         let id = slug(&option_id);
@@ -258,9 +259,17 @@ fn from_status_with_context(payload: &Value, context_window: i64) -> Option<Cata
     let selected = clean(options["selectedOptionId"].as_str().unwrap_or(""));
     let mut models: Vec<Value> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    if let Some(list) = options["options"].as_array() {
+    let raw_list = options["options"]
+        .as_array()
+        .or_else(|| options["availableOptions"].as_array());
+    if let Some(list) = raw_list {
         for option in list {
-            let option_id = clean(option["id"].as_str().unwrap_or(""));
+            let option_id = clean(
+                option["id"]
+                    .as_str()
+                    .or_else(|| option["optionId"].as_str())
+                    .unwrap_or(""),
+            );
             let id = slug(&option_id);
             if id.is_empty() || option_id.is_empty() || !seen.insert(id.clone()) {
                 continue;
@@ -400,7 +409,7 @@ fn load_with_context(
             Error::http(502, "Today AI 模型目录为空").with_code("protocol_error")
         })
     };
-    // 国际站没有 model-services 目录（该端点目前返回 503），直接走 pricing。
+    // model-services 优先（请求头含 pricing.model_options.v2）；国际站若仍不可用则回退 pricing。
     if !region.model_services_supported() {
         return from_pricing();
     }
@@ -601,8 +610,9 @@ pub fn select(
             },
         )
     };
-    // 切档是账号级尽力而为：鉴权/宿主错误照常失败，其它（含上游 503）
-    // 只记录到返回值，不阻断整场对话。
+    // 切档是账号级尽力而为：仅真实鉴权失败（401 / CREDENTIAL_EXPIRED）与宿主错误
+    // 照常返回；套餐/权限 403、选项不可用 404、上游 503 等都不阻断整场对话，
+    // 避免把套餐权限拒绝误当成登录失效。
     if let Err(error) = result {
         if errors::is_auth_failure(&error) || errors::host_failure(&error) {
             return Err(error);

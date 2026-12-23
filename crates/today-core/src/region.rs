@@ -12,12 +12,13 @@ pub const APP_VERSION: &str = "2.0.0";
 pub const CLIENT_PLATFORM: &str = "web";
 pub const USER_AGENT: &str = "TodayDesktop/1.24.0 (web)";
 
-/// 与官方 Web 客户端对齐的基础能力声明；不含 `pricing.model_options.v2`，
-/// 以便 `/v1/pricing/status` 继续返回 v1 兼容目录作为兜底。
-pub const CLIENT_CAPABILITIES: &str = "chat.automation_card.v1,chat.brief_card.v1,chat.browser.v1,chat.connector_automation_card.v1,chat.connector_auth_card.v1,chat.follow_up_recommendations.v1,chat.qa_single_select.immediate.v1,chat.qa_cardflow_single.v1,chat.message_reactions.unicode.v1,connectors.account_management.v1,pricing.cn_usage_locked_recovery.v1";
+/// 与线上官方 Web 客户端对齐的能力声明（含 `pricing.model_options.v2`）。
+/// 未声明 `pricing.model_options.v2` 时，`/v1/pricing/status` 只回 v1 兼容占位
+/// （`options` 常为 `null`），且部分模型/定价接口会按旧客户端策略拒绝请求。
+pub const CLIENT_CAPABILITIES: &str = "chat.automation_card.v1,chat.brief_card.v1,chat.browser.v1,chat.external_app_card.v3,chat.connector_automation_card.v1,chat.connector_auth_card.v1,chat.follow_up_recommendations.v1,chat.qa_single_select.immediate.v1,chat.qa_cardflow_single.v1,chat.message_actions.v1,chat.message_reactions.unicode.v1,chat.phone_call.v1,chat.typing_activity.v1,chat.vault_form.v1,chat.vault_form.v2,chat.vault_form.credential.v1,chat.vault_form.generic.v1,connectors.account_management.v1,phone_call.live.v1,phone_call.timeline.v1,pricing.cn_alipay_monthly_upgrade.v1,pricing.cn_usage_locked_recovery.v1,pricing.model_options.v2,pricing.pro_plus.v1,pricing.usage_breakdown_tags.v1,ideas.connector_guidance.v1,settings.connect_agents.v1";
 
-/// `/v1/model-services/*` 端点附带的能力声明。
-pub const MODEL_SERVICES_CAPABILITIES: &str = "chat.automation_card.v1,chat.brief_card.v1,chat.browser.v1,chat.connector_automation_card.v1,chat.connector_auth_card.v1,chat.follow_up_recommendations.v1,chat.qa_single_select.immediate.v1,chat.qa_cardflow_single.v1,chat.message_reactions.unicode.v1,connectors.account_management.v1,pricing.cn_usage_locked_recovery.v1,pricing.model_options.v2";
+/// `/v1/model-services/*` 端点附带的能力声明（必须含 `pricing.model_options.v2`）。
+pub const MODEL_SERVICES_CAPABILITIES: &str = CLIENT_CAPABILITIES;
 
 impl Region {
     pub fn id(self) -> &'static str {
@@ -123,11 +124,12 @@ impl Region {
         }
     }
 
-    /// 是否使用 `/v1/model-services/*` 目录。国际站网页端只带
-    /// `/v1/pricing/*` 档位，`/v1/model-services/*` 目前会返回 503
-    /// “Model services are temporarily unavailable”，因此国际站直连 pricing。
+    /// 是否使用 `/v1/model-services/*` 目录与切档。
+    /// 国际站此前报 503 是因为请求头未声明 `pricing.model_options.v2`；
+    /// 补齐网页版能力声明与 Origin/Referer 后，`/v1/model-services/catalog`
+    /// 和 `/v1/model-services/selection` 在国际站可用，失败时仍会回退 pricing。
     pub fn model_services_supported(self) -> bool {
-        matches!(self, Self::Cn)
+        true
     }
 
     /// 是否有设备注册端点（`/registry/devices`）。国际站网页端没有该端点，
@@ -212,10 +214,12 @@ mod tests {
     }
 
     #[test]
-    fn model_services_and_device_registry_are_cn_only() {
+    fn model_services_supported_for_both_sites_and_device_registry_cn_only() {
         assert!(Region::Cn.model_services_supported());
-        assert!(!Region::Global.model_services_supported());
+        assert!(Region::Global.model_services_supported());
         assert!(Region::Cn.device_registry_supported());
         assert!(!Region::Global.device_registry_supported());
+        assert!(CLIENT_CAPABILITIES.contains("pricing.model_options.v2"));
+        assert!(MODEL_SERVICES_CAPABILITIES.contains("pricing.model_options.v2"));
     }
 }

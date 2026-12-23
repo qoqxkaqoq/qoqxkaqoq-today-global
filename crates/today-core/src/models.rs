@@ -344,7 +344,10 @@ fn remembered(region: Region) -> Value {
 
 pub fn selected(region: Region) -> (String, &'static str) {
     let saved = remembered(region);
-    let source = if region.model_services_supported() {
+    let source = if region == Region::Global {
+        // 国际站统一走 model-services 档位，忽略历史缓存里的 pricing 标记。
+        "model-services"
+    } else if region.model_services_supported() {
         match saved["source"].as_str() {
             Some("pricing") => "pricing",
             _ => "model-services",
@@ -568,7 +571,8 @@ pub fn resolve(models: &[Value], selected: &str, requested: &str) -> Option<Valu
     None
 }
 
-/// 切档：v2 优先，服务端 404/405/501 时回退 v1；v1 来源则反向回退。
+/// 切档：获取账号锁后执行。调用方若需把「切档 + 发消息入队」放进同一把锁，
+/// 请自行获取 `AccountLock` 并调用 [`select_locked`]，避免重入死锁。
 pub fn select(
     region: Region,
     token: &str,
@@ -576,25 +580,98 @@ pub fn select(
     model: &Value,
     source: &str,
 ) -> Result<()> {
-    let option_id = model["optionId"].as_str().unwrap_or("");
-    let provider_id = model["providerId"].as_str().unwrap_or("");
+    let _lock = sdk::AccountLock::acquire()?;
+    select_locked(region, token, device, model, source)
+}
+
+/// 已在账号锁内执行的切档。
+///
+/// 国际站策略（实测上游确认）：
+/// - 切档前用 `GET /v1/model-services/selection` 核对上游**真实选中**档位，而非盲信本地缓存；
+///   只有上游当前已等于目标 optionId 才跳过 PUT。
+/// - 切档走 `PUT /v1/model-services/selection`，绝不回退免费账号必 403 的 `pricing/model-option`。
+/// - 切档失败或复核不一致直接报错返回，绝不静默用默认模型（如 DeepSeek）冒充目标模型回答。
+fn cache_selected(region: Region, option_id: &str, source: &str) {
+    let mut value = remembered(region);
+    if !value.is_object() {
+        value = json!({});
+    }
+    value["selected"] = json!(option_id);
+    value["source"] = json!(source);
+    value["region"] = json!(region.id());
+    value["fetchedAt"] = json!(sdk::now());
+    if let Ok(snapshot) = state::get(Scope::Account, &selection_key(region), 1) {
+        let _ = state::compare_exchange(
+            Scope::Account,
+            &selection_key(region),
+            1,
+            snapshot.revision,
+            value,
+            SELECTION_TTL_MS,
+        );
+    }
+}
+
+pub fn select_locked(
+    region: Region,
+    token: &str,
+    device: &str,
+    model: &Value,
+    source: &str,
+) -> Result<()> {
+    let option_id = model["optionId"].as_str().unwrap_or("").trim().to_string();
+    let provider_id = model["providerId"].as_str().unwrap_or("").trim().to_string();
     if option_id.is_empty() {
         return Ok(());
     }
-    let (selected_id, _) = selected(region);
-    if selected_id == option_id {
+
+    if region == Region::Global {
+        match http::current_model_services_option(region, token, device) {
+            Ok(Some(current)) if current == option_id => {
+                cache_selected(region, &option_id, "model-services");
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(error) if errors::is_auth_failure(&error) || errors::host_failure(&error) => {
+                return Err(error);
+            }
+            Err(_) => {}
+        }
+        http::put_model_services_selection(region, token, device, &option_id, &provider_id)
+            .map_err(|error| {
+                if error.status.is_some() {
+                    Error::http(
+                        error.status.unwrap_or(502),
+                        format!("切换国际站模型档位到 {option_id} 被拒绝或失败：{}", error.message),
+                    )
+                    .with_code(error.code.unwrap_or_else(|| "model_select_failed".to_string()))
+                } else {
+                    error
+                }
+            })?;
+        // PUT 后复核一次上游真实选中项，确保档位确实切过去了再发消息。
+        if let Ok(Some(current)) = http::current_model_services_option(region, token, device) {
+            if current != option_id {
+                return Err(
+                    Error::http(502, format!("切档未生效：期望 {option_id}，上游仍为 {current}"))
+                        .with_code("option_mismatch"),
+                );
+            }
+        }
+        cache_selected(region, &option_id, "model-services");
         return Ok(());
     }
-    let _lock = sdk::AccountLock::acquire()?;
+
+    // 国内站保持原有切档与尽力而为策略不变。
     let (selected_id, _) = selected(region);
     if selected_id == option_id {
         return Ok(());
     }
     let result = if source == "pricing" || !region.model_services_supported() {
         if provider_id.is_empty() {
-            http::put_model_option(region, token, device, option_id).or_else(|error| {
+            http::put_model_option(region, token, device, &option_id).or_else(|error| {
                 fallback_status(error, &|| {
-                    http::put_model_services_selection(region, token, device, option_id, provider_id)
+                    http::put_model_services_selection(region, token, device, &option_id, &provider_id)
                 })
             })
         } else {
@@ -602,39 +679,37 @@ pub fn select(
             Ok(())
         }
     } else {
-        http::put_model_services_selection(region, token, device, option_id, provider_id).or_else(
+        http::put_model_services_selection(region, token, device, &option_id, &provider_id).or_else(
             |error| {
                 fallback_status(error, &|| {
-                    http::put_model_option(region, token, device, option_id)
+                    http::put_model_option(region, token, device, &option_id)
                 })
             },
         )
     };
-    // 切档是账号级尽力而为：仅真实鉴权失败（401 / CREDENTIAL_EXPIRED）与宿主错误
-    // 照常返回；套餐/权限 403、选项不可用 404、上游 503 等都不阻断整场对话，
-    // 避免把套餐权限拒绝误当成登录失效。
     if let Err(error) = result {
         if errors::is_auth_failure(&error) || errors::host_failure(&error) {
             return Err(error);
         }
         return Ok(());
     }
-    let saved = remembered(region);
-    let snapshot = state::get(Scope::Account, &selection_key(region), 1)?;
-    let mut value = saved;
+    let mut value = remembered(region);
     if !value.is_object() {
-        value = json!({ "source": source, "fetchedAt": sdk::now(), "region": region.id() });
+        value = json!({});
     }
     value["selected"] = json!(option_id);
+    value["source"] = json!(source);
     value["region"] = json!(region.id());
-    state::compare_exchange(
-        Scope::Account,
-        &selection_key(region),
-        1,
-        snapshot.revision,
-        value,
-        SELECTION_TTL_MS,
-    )?;
+    if let Ok(snapshot) = state::get(Scope::Account, &selection_key(region), 1) {
+        let _ = state::compare_exchange(
+            Scope::Account,
+            &selection_key(region),
+            1,
+            snapshot.revision,
+            value,
+            SELECTION_TTL_MS,
+        );
+    }
     Ok(())
 }
 

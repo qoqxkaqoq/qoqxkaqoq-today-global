@@ -42,6 +42,12 @@ node scripts/verify.mjs dist/<id>-<version>-wasm32-unknown-unknown.zip
 
 ## 更新记录
 
+### 0.1.4
+- 国际站恢复独立任务会话（`target: { type: "new_task", surface: "task_panel" }`）发送首轮消息：实测主会话 `isMainChat: true` 会把并发请求合并进同一上下文，导致并发探针返回同一份文本且串成默认模型（如选 GPT-6 Luna 指纹测出 DeepSeek）；独立任务会话相互隔离，实测 GPT-6 Luna 指纹准确识别为 `gpt-6-luna`。
+- 修复发消息 202 响应解析：响应字段平铺在顶层（无 `data` 包裹），原解析漏读顶层 `canonicalMessage.conversationId`/`taskId`；现已兼容并正确提取独立会话 ID。
+- 切档防串台与真实核对：把「切档 + 发消息入队」放进同一把账号锁（`AccountLock`）内串行执行；切档前查询上游 `GET /v1/model-services/selection` 真实选中项（不再盲信本地缓存跳过 PUT），PUT 后校验回显并复核上游档位；切档失败明确报错，不再静默用其它模型冒充回答，也不回退免费号必 403 的 `pricing/model-option`。
+- 轮询与完成判断修正：不再把 `paging.nextCursor`（向旧翻页游标）误作增量 `after` 游标（改为每次拉最新 50 条按 `originClientMessageId` 精确匹配，杜绝并发串答案）；严格以 `isFinal == true` 判断整轮完成（忽略 `state=completed, isFinal=false` 的中间片段），最终一次性输出干净完整正文；国际站无进展超时放宽到 150 秒。
+
 ### 0.1.3
 
 - 修复国际站报 403「You do not have permission to perform this action.」：

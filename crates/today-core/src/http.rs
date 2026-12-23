@@ -591,7 +591,7 @@ pub fn put_model_services_selection(
         let user_id = current_user_id(region)?;
         return put_selection_cn(token, &user_id, option_id);
     }
-    request_json(
+    let reply = request_json(
         region,
         "PUT",
         "/v1/model-services/selection",
@@ -599,8 +599,38 @@ pub fn put_model_services_selection(
         device,
         Some(&selection_body(region, option_id, provider_id)),
         true,
-    )
-    .map(|_| ())
+    )?;
+    // 国际站 200 响应会回显 data.selection.optionId；若回显与目标不一致，视为未切换。
+    if let Some(returned) = reply
+        .pointer("/data/selection/optionId")
+        .and_then(Value::as_str)
+        .or_else(|| reply.pointer("/selection/optionId").and_then(Value::as_str))
+    {
+        if !returned.trim().is_empty() && returned.trim() != option_id {
+            return Err(Error::http(
+                502,
+                format!("上游模型切档未生效：期望 {option_id}，实际仍为 {returned}"),
+            )
+            .with_code("option_mismatch"));
+        }
+    }
+    Ok(())
+}
+
+/// 读取上游当前真实选中的官方档位 `optionId`（避免本地缓存与上游不一致导致跳过切档）。
+pub fn current_model_services_option(
+    region: Region,
+    token: &str,
+    device: &str,
+) -> Result<Option<String>> {
+    let payload = model_services_selection(region, token, device)?;
+    Ok(payload
+        .pointer("/data/selection/optionId")
+        .and_then(Value::as_str)
+        .or_else(|| payload.pointer("/selection/optionId").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
 }
 
 pub fn put_model_option(region: Region, token: &str, device: &str, option_id: &str) -> Result<()> {
@@ -627,7 +657,10 @@ pub struct Accepted {
 }
 
 /// 发送一条 canonical 消息。
-/// `conversation_id` 非空时追加到既有会话，否则走主会话（`isMainChat: true`）。
+/// `conversation_id` 非空时追加到既有独立会话，否则新建独立任务会话
+/// （`target: { type: "new_task", surface: "task_panel" }`）。
+/// 注意：不能用主会话 `isMainChat: true` 跑并发请求——上游会把同一主会话里的多条
+/// 并发消息合并进同一上下文，导致多个请求返回同一份回复、且模型路由串台。
 #[allow(clippy::too_many_arguments)]
 pub fn append_message(
     region: Region,
@@ -640,7 +673,7 @@ pub fn append_message(
 ) -> Result<Accepted> {
     let mut request = json!({ "clientMessageId": client_message_id, "body": body });
     if conversation_id.is_empty() {
-        request["isMainChat"] = json!(true);
+        request["target"] = json!({ "type": "new_task", "surface": "task_panel" });
     } else {
         request["isMainChat"] = json!(false);
         request["conversationId"] = json!(conversation_id);
@@ -667,7 +700,13 @@ pub fn append_message(
 /// `conversationId` 时才作为会话查询参数使用；只有 `threadId` 时应拉主会话历史后按
 /// `threadId` / `originClientMessageId` 匹配，避免拿错参数触发上游 403 权限拒绝。
 pub fn accepted(payload: &Value, known_conversation: &str, known_task: &str) -> Result<Accepted> {
-    let data = &payload["data"];
+    // 202 响应直接平铺在顶层（{threadId, canonicalMessage, taskId, ...}），
+    // 部分接口则用 `{data: {...}}` 包裹；两种形状都要正确解出 canonicalMessage。
+    let data = if payload["data"].is_object() {
+        &payload["data"]
+    } else {
+        payload
+    };
     let canonical = &data["canonicalMessage"];
     let conversation_id = pick_text(&[
         data["conversationId"].as_str(),
@@ -692,8 +731,8 @@ pub fn accepted(payload: &Value, known_conversation: &str, known_task: &str) -> 
         .with_code("protocol_error"));
     }
     let task_id = pick_text(&[
-        data["taskId"].as_str(),
         canonical["taskId"].as_str(),
+        data["taskId"].as_str(),
         data["message"]["taskId"].as_str(),
         payload["taskId"].as_str(),
         Some(known_task),
@@ -718,7 +757,6 @@ fn pick_text(values: &[Option<&str>]) -> Option<String> {
 
 pub struct Page {
     pub items: Vec<Value>,
-    pub next_cursor: Option<String>,
 }
 
 /// 历史读取；`after` 游标可能含 `+`/`=`，必须 URL 转义。
@@ -750,12 +788,7 @@ pub fn history(
         .or_else(|| data["messages"].as_array())
         .cloned()
         .unwrap_or_default();
-    let next_cursor = data["paging"]["nextCursor"]
-        .as_str()
-        .map(str::trim)
-        .filter(|cursor| !cursor.is_empty())
-        .map(str::to_string);
-    Ok(Page { items, next_cursor })
+    Ok(Page { items })
 }
 
 // ── 国内站参考 CN 协议（Android 客户端） ────────────────────────────────
@@ -1066,6 +1099,23 @@ mod tests {
         assert_eq!(reuse.conversation_id, "conv-known");
         assert_eq!(reuse.thread_id, "thread-9");
         assert_eq!(reuse.task_id, "task-9");
+    }
+
+    #[test]
+    fn accepted_reads_top_level_202_shape_with_canonical_conversation() {
+        // 国际站实测 202 响应：字段直接在顶层（无 data 包裹），canonicalMessage 在顶层。
+        let payload = json!({
+            "threadId": "01a2-thread", "messageId": "01a2-msg", "isDuplicate": false,
+            "canonicalMessage": {
+                "id": "01a2-msg", "conversationId": "conv-task-1", "threadId": "01a2-thread",
+                "taskId": "task-1", "role": "user", "state": "completed", "isFinal": true
+            },
+            "taskId": "task-1"
+        });
+        let got = accepted(&payload, "", "").unwrap();
+        assert_eq!(got.conversation_id, "conv-task-1");
+        assert_eq!(got.thread_id, "01a2-thread");
+        assert_eq!(got.task_id, "task-1");
     }
 
     #[test]

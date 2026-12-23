@@ -3,7 +3,7 @@
   "name": "Today AI 国际站",
   "description": "接入 Today AI 国际站（today.ai），支持邮箱验证码登录、Cookie/Bearer 导入、令牌续期、在线模型目录、OpenAI 兼容对话（思考内容与工具文本模拟）与额度查询。",
   "homepage": "https://github.com/qoqxkaqoq/qoqxkaqoq-today-global",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "protocol": 1,
   "license": "AGPL-3.0-only",
   "author": "qoqxkaqoq",

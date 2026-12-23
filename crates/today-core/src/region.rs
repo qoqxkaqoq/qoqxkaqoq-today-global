@@ -8,9 +8,16 @@ pub enum Region {
     Global,
 }
 
-pub const APP_VERSION: &str = "2.0.0";
-pub const CLIENT_PLATFORM: &str = "web";
-pub const USER_AGENT: &str = "TodayDesktop/1.24.0 (web)";
+// 官方 Windows PC 桌面客户端标识（解包官方安装包 v1.31.1 核对）：
+// Electron 主进程拦截器对 API 请求强制设置 X-App-Version=1.31.1、X-Client-Platform=windows-client，
+// UA 由 createDesktopUserAgent 拼接（Chrome 内核 + TodayDesktop/<版本> + TodayPlatform/Windows）。
+pub const APP_VERSION: &str = "1.31.1";
+pub const CLIENT_PLATFORM: &str = "windows-client";
+pub const USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.250 Safari/537.36 TodayDesktop/1.31.1 TodayPlatform/Windows";
+/// 官方桌面端页面所在的本地回环 origin（CDP 抓包实测 Origin/Referer 原值，非外网网页域名）。
+pub const DESKTOP_ORIGIN: &str = "http://today-desktop.localhost";
+pub const DESKTOP_REFERER: &str = "http://today-desktop.localhost/";
 
 /// 与线上官方 Web 客户端对齐的能力声明（含 `pricing.model_options.v2`）。
 /// 未声明 `pricing.model_options.v2` 时，`/v1/pricing/status` 只回 v1 兼容占位
@@ -132,12 +139,6 @@ impl Region {
         true
     }
 
-    /// 是否有设备注册端点（`/registry/devices`）。国际站网页端没有该端点，
-    /// `x-device-id` 用本地稳定 id 即可。
-    pub fn device_registry_supported(self) -> bool {
-        matches!(self, Self::Cn)
-    }
-
     pub fn api(&self, path: &str) -> String {
         format!("{}{path}", self.api_base())
     }
@@ -214,12 +215,26 @@ mod tests {
     }
 
     #[test]
-    fn model_services_supported_for_both_sites_and_device_registry_cn_only() {
+    fn model_services_supported_for_both_sites() {
         assert!(Region::Cn.model_services_supported());
         assert!(Region::Global.model_services_supported());
-        assert!(Region::Cn.device_registry_supported());
-        assert!(!Region::Global.device_registry_supported());
         assert!(CLIENT_CAPABILITIES.contains("pricing.model_options.v2"));
         assert!(MODEL_SERVICES_CAPABILITIES.contains("pricing.model_options.v2"));
+    }
+
+    #[test]
+    fn user_agent_and_platform_match_official_pc_desktop() {
+        assert_eq!(APP_VERSION, "1.31.1");
+        assert_eq!(CLIENT_PLATFORM, "windows-client");
+        assert_eq!(DESKTOP_ORIGIN, "http://today-desktop.localhost");
+        assert_eq!(DESKTOP_REFERER, "http://today-desktop.localhost/");
+        assert_eq!(CLIENT_CAPABILITIES, MODEL_SERVICES_CAPABILITIES);
+        assert_eq!(CLIENT_CAPABILITIES.split(',').count(), 27);
+        assert_eq!(
+            USER_AGENT,
+            format!(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.250 Safari/537.36 TodayDesktop/{APP_VERSION} TodayPlatform/Windows"
+            )
+        );
     }
 }

@@ -22,10 +22,6 @@ fn selection_key(region: Region) -> String {
     format!("today-selection:{}", region.id())
 }
 
-fn device_key(region: Region) -> String {
-    format!("today-device:{}", region.id())
-}
-
 /// `model.glm-5.4` → `glm-5.4`。
 pub fn slug(option_id: &str) -> String {
     let trimmed = option_id.trim();
@@ -358,46 +354,17 @@ pub fn selected(region: Region) -> (String, &'static str) {
     (saved["selected"].as_str().unwrap_or("").to_string(), source)
 }
 
-/// 注册过的设备 id 缓存在账号状态里；缺失或站点不符时重新注册。
-pub fn device(region: Region, token: &str) -> Result<String> {
+/// Web 原生 `X-Device-Id`：与官方网页版 localStorage `today:web-device-id` 一致的
+/// 本地稳定 `web_<uuid>`，不调用网页版前端不存在的 `/registry/devices` 注册接口。
+pub fn device(region: Region, _token: &str) -> Result<String> {
     let record = account::current(region)?;
     let fallback = util::text(&record["secret"], &["device_id"]);
-    let saved = state::get(Scope::Account, &device_key(region), 1)
-        .map(|snapshot| snapshot.value)
-        .unwrap_or(Value::Null);
-    if saved["region"].as_str() == Some(region.id()) {
-        if let Some(id) = saved["id"].as_str().filter(|id| !id.is_empty()) {
-            return Ok(id.to_string());
-        }
-    }
     let machine = if fallback.is_empty() {
         util::device_id(region.id())
     } else {
         fallback
     };
-    // 国际站没有 `/registry/devices`：`x-device-id` 只需稳定，本地生成即可，
-    // 避免每次对话都白发一个必然 404 的注册请求。
-    if !region.device_registry_supported() {
-        return Ok(machine);
-    }
-    match http::register_device(region, token, &machine) {
-        Ok(id) => {
-            let snapshot = state::get(Scope::Account, &device_key(region), 1)?;
-            if snapshot.compatible {
-                let _ = state::compare_exchange(
-                    Scope::Account,
-                    &device_key(region),
-                    1,
-                    snapshot.revision,
-                    json!({ "id": id, "region": region.id() }),
-                    0,
-                );
-            }
-            Ok(id)
-        }
-        // 注册失败时保留机器 id，轮询与发送仍可兜底。
-        Err(_) => Ok(machine),
-    }
+    Ok(machine)
 }
 
 fn load_with_context(
@@ -586,10 +553,12 @@ pub fn select(
 
 /// 已在账号锁内执行的切档。
 ///
-/// 国际站策略（实测上游确认）：
+/// 国际站策略（统一 Web 原生渠道，实测上游确认）：
+/// - 目录、查档、切档均为官方网页版实际使用的 Web 原生接口，统一走 Web 请求头。
 /// - 切档前用 `GET /v1/model-services/selection` 核对上游**真实选中**档位，而非盲信本地缓存；
 ///   只有上游当前已等于目标 optionId 才跳过 PUT。
-/// - 切档走 `PUT /v1/model-services/selection`，绝不回退免费账号必 403 的 `pricing/model-option`。
+/// - 切档走 Web 原生 `PUT /v1/model-services/selection`（Web 请求体 `{optionId}`），
+///   绝不回退免费账号必 403 的 `pricing/model-option`。
 /// - 切档失败或复核不一致直接报错返回，绝不静默用默认模型（如 DeepSeek）冒充目标模型回答。
 fn cache_selected(region: Region, option_id: &str, source: &str) {
     let mut value = remembered(region);

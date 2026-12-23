@@ -40,7 +40,20 @@ node scripts/verify.mjs dist/<id>-<version>-wasm32-unknown-unknown.zip
 
 联网来源与所需宿主能力见 `wasm.json`。插件不读取本地目录，不携带 UI。
 
+## 接口渠道归属
+
+两站统一采用**官方 Windows PC 桌面渠道**（解包官方桌面版安装包 `v1.31.1` 核对实现，并用真实账号实测）：
+
+- **请求头来源验证**：解包官方安装包源码 + 隔离启动官方桌面版用 CDP 抓取 `requestWillBeSentExtraInfo`（网络栈最终发出的真实请求头）双重核对一致。
+- **统一 PC 桌面请求头**：`X-Client-Platform: windows-client`、`X-App-Version: 1.31.1`、`User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.250 Safari/537.36 TodayDesktop/1.31.1 TodayPlatform/Windows`、完整能力头（含 `pricing.model_options.v2`），`Origin: http://today-desktop.localhost`、`Referer: http://today-desktop.localhost/`（本地回环域，经 CDP 线上抓包逐字确认），`X-Client-Capabilities` 统一使用桌面端唯一 718 字符能力串。Cookie 换 token（`/api/token`）亦使用同一 UA、平台头与回环 Origin，验证码登录请求使用同一 UA。
+- **使用的接口（桌面端与网页版共用）**：OTP 登录 `/api/auth/*`、Cookie 换 token `/api/token`、`GET /v1/users/me`、`GET /v1/pricing/status`、`GET /v1/model-services/catalog`、`GET /v1/model-services/selection`、`PUT /v1/model-services/selection`（请求体 `{optionId, providerId?}`，桌面渠道实测 200）、`POST /v1/messages`（`new_task` 独立任务会话）、`GET /v1/conversations/messages`。
+- **设备标识**：`X-Device-Id` 使用本地稳定 `web_<uuid>`。官方桌面端的 `/registry/devices` 注册仅用于其 WebSocket 长连接在线设备标识，本插件走 HTTP 轮询、不开 WebSocket，故不调用，且不复用 Android 渠道头。
+
 ## 更新记录
+
+### 0.1.5
+- **统一对齐官方 Windows PC 桌面渠道身份**（依据官方安装包解包源码）：API 请求 `X-Client-Platform` 统一为 `windows-client`、`X-App-Version` 为 `1.31.1`、`User-Agent` 为官方桌面端完整 UA（`...Chrome/150.0.7871.250 Safari/537.36 TodayDesktop/1.31.1 TodayPlatform/Windows`），`Origin`/`Referer` 对齐桌面端本地回环域 `http://today-desktop.localhost`，全链路（含 `/api/token` 换票）UA、平台头与回环 Origin 保持一致。
+- 清理内部残留的 Android 渠道分支与 `/registry/devices` 注册死代码，模型目录、查档、切档全部统一走桌面端/网页版共用的 `/v1/model-services/*`（切档请求体 `{optionId}`），设备标识统一本地稳定 `web_<uuid>`。
 
 ### 0.1.4
 - 国际站恢复独立任务会话（`target: { type: "new_task", surface: "task_panel" }`）发送首轮消息：实测主会话 `isMainChat: true` 会把并发请求合并进同一上下文，导致并发探针返回同一份文本且串成默认模型（如选 GPT-6 Luna 指纹测出 DeepSeek）；独立任务会话相互隔离，实测 GPT-6 Luna 指纹准确识别为 `gpt-6-luna`。

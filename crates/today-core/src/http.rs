@@ -2,7 +2,13 @@
 
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 
-use crate::{account, errors, util, Region};
+// 渠道约定：API 请求统一走官方 Windows PC 桌面渠道头（`base_headers`：`windows-client` +
+// `1.31.1` + TodayDesktop UA，不带外网 Origin/Referer）。这些接口（`pricing/*`、`model-services/*`、
+// `POST /v1/messages` new_task、`GET /v1/conversations/messages`）均为官方桌面端/网页版共有的接口。
+// 下方 `android_headers` / `cn_request`（`/v2/messages`、`isMainChat` 主会话）属于
+// 网页版没有的旧 App 接口，仅保留给旧引用分支，保持 Android 渠道头与 Android UA。
+
+use crate::{errors, util, Region};
 
 pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 /// Today 单条 canonical 消息请求体硬限。
@@ -49,11 +55,13 @@ fn base_headers(
     json_body: bool,
     capabilities: &str,
 ) -> Value {
+    // 官方 Windows PC 桌面渠道头（CDP 线上抓包逐字核对）：X-Client-Platform=windows-client、
+    // X-App-Version=1.31.1、TodayDesktop UA，Origin/Referer 为本地回环域 http://today-desktop.localhost。
     let mut headers = json!({
         "accept": "application/json",
         "accept-language": region.accept_language(),
-        "origin": region.web_base(),
-        "referer": format!("{}/", region.web_base()),
+        "origin": crate::region::DESKTOP_ORIGIN,
+        "referer": crate::region::DESKTOP_REFERER,
         "x-app-version": crate::region::APP_VERSION,
         "x-client-capabilities": capabilities,
         "x-client-platform": crate::region::CLIENT_PLATFORM,
@@ -183,8 +191,9 @@ pub fn exchange_token(region: Region, cookie: &str) -> Result<(String, i64)> {
             "accept": "application/json",
             "content-type": "application/json",
             "accept-language": region.accept_language(),
-            "origin": region.web_base(),
-            "referer": format!("{}/", region.web_base()),
+            "origin": crate::region::DESKTOP_ORIGIN,
+            "referer": crate::region::DESKTOP_REFERER,
+            "user-agent": crate::region::USER_AGENT,
             "x-app-version": crate::region::APP_VERSION,
             "x-client-platform": crate::region::CLIENT_PLATFORM,
             "cookie": jar
@@ -390,37 +399,11 @@ pub fn me(region: Region, token: &str, device: &str) -> Result<Value> {
     })
 }
 
-pub fn register_device(region: Region, token: &str, device: &str) -> Result<String> {
-    let body = json!({
-        "name": "Today Web",
-        "clientPlatform": crate::region::CLIENT_PLATFORM,
-        "clientType": "web-dashboard",
-        "platform": "web",
-        "version": crate::region::APP_VERSION,
-        "notificationEnabled": false,
-        "clientMachineId": device
-    });
-    let payload = request_json(
-        region,
-        "POST",
-        "/registry/devices",
-        token,
-        device,
-        Some(&body),
-        false,
-    )?;
-    payload["device"]["id"]
-        .as_str()
-        .or_else(|| payload.pointer("/data/device/id").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            Error::http(502, "Today AI 设备注册响应里没有 device.id").with_code("protocol_error")
-        })
-}
+// ── 套餐 / 额度 / 模型档位（官方桌面端与网页版共用接口） ───────────────────────────────
 
-// ── 套餐 / 额度 / 模型档位 ────────────────────────────────────────────
+// 以下 `/v1/pricing/*` 与 `/v1/model-services/*` 均为官方桌面端内置前端与网页版实际调用的接口，
+// 统一走 `base_headers`（官方 PC 桌面渠道头），
+// 不调用网页版没有的 `/registry/devices`。
 
 pub fn pricing_status(region: Region, token: &str, device: &str) -> Result<Value> {
     let payload = get(region, "/v1/pricing/status", token, device)?;
@@ -465,11 +448,7 @@ pub fn model_services_catalog(region: Region, token: &str, device: &str) -> Resu
     if !region.model_services_supported() {
         return Err(model_services_unsupported(region));
     }
-    // 国内站参考 CN 协议：Android 头 + X-User-Id 才返回与 App 一致的官方目录。
-    if region == Region::Cn {
-        let user_id = current_user_id(region)?;
-        return cn_request("GET", "/v1/model-services/catalog", token, &user_id, None);
-    }
+    // 模型目录：桌面端与网页版共用接口，统一走 PC 桌面渠道头。
     request_json(
         region,
         "GET",
@@ -538,12 +517,9 @@ pub fn custom_model_configs(region: Region, token: &str, device: &str) -> Result
     Ok(items)
 }
 
-/// 官方档位切换请求体。国内站官方模型（`providerId` 为空）必须声明 `type: "official"`；
-/// 其它站点与自定义 provider 维持旧形状，不猜测 custom type。
-fn selection_body(region: Region, option_id: &str, provider_id: &str) -> Value {
-    if region == Region::Cn && provider_id.is_empty() {
-        return json!({ "type": "official", "optionId": option_id });
-    }
+/// Web 原生切档请求体（官方网页版 `select` 实现：`{optionId}`，自定义模型附 `providerId`，
+/// 不带 App 特有的 `type: "official"`）。已在两站真实账号实测 200 生效。
+fn selection_body(option_id: &str, provider_id: &str) -> Value {
     let mut body = json!({ "optionId": option_id });
     if !provider_id.is_empty() {
         body["providerId"] = json!(provider_id);
@@ -551,32 +527,7 @@ fn selection_body(region: Region, option_id: &str, provider_id: &str) -> Value {
     body
 }
 
-/// 国内站官方档位切换：Android 头 + `{type:"official",optionId}`，`user_id` 取自账号 secret。
-fn put_selection_cn(token: &str, user_id: &str, option_id: &str) -> Result<()> {
-    let body = selection_body(Region::Cn, option_id, "");
-    cn_request(
-        "PUT",
-        "/v1/model-services/selection",
-        token,
-        user_id,
-        Some(&body),
-    )
-    .map(|_| ())
-}
-
-/// 账号 secret 里的稳定用户 id（`user_id` / `userId` / `uid`）。
-pub fn current_user_id(region: Region) -> Result<String> {
-    let record = account::current(region)?;
-    let user_id = util::text(&record["secret"], &["user_id", "userId", "uid"]);
-    if user_id.is_empty() {
-        return Err(
-            Error::http(409, "Today AI 账号缺少用户 id，无法按官方协议切换模型")
-                .with_code("identity_missing"),
-        );
-    }
-    Ok(user_id)
-}
-
+/// 切档：`PUT /v1/model-services/selection`（官方 PC 桌面渠道头 + `{optionId, providerId?}`）。
 pub fn put_model_services_selection(
     region: Region,
     token: &str,
@@ -587,20 +538,16 @@ pub fn put_model_services_selection(
     if !region.model_services_supported() {
         return Err(model_services_unsupported(region));
     }
-    if region == Region::Cn && provider_id.is_empty() {
-        let user_id = current_user_id(region)?;
-        return put_selection_cn(token, &user_id, option_id);
-    }
     let reply = request_json(
         region,
         "PUT",
         "/v1/model-services/selection",
         token,
         device,
-        Some(&selection_body(region, option_id, provider_id)),
+        Some(&selection_body(option_id, provider_id)),
         true,
     )?;
-    // 国际站 200 响应会回显 data.selection.optionId；若回显与目标不一致，视为未切换。
+    // 200 响应会回显 data.selection.optionId；若回显与目标不一致，视为未切换。
     if let Some(returned) = reply
         .pointer("/data/selection/optionId")
         .and_then(Value::as_str)
@@ -1140,23 +1087,24 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("pricing.model_options.v2"));
-        assert_eq!(headers["origin"], "https://today.ai");
-        assert_eq!(headers["referer"], "https://today.ai/");
+        assert_eq!(headers["x-client-platform"], "windows-client");
+        assert_eq!(headers["x-app-version"], "1.31.1");
+        assert_eq!(headers["user-agent"], crate::region::USER_AGENT);
+        assert_eq!(headers["origin"], "http://today-desktop.localhost");
+        assert_eq!(headers["referer"], "http://today-desktop.localhost/");
     }
 
     #[test]
-    fn official_cn_selection_body_declares_type_but_others_do_not() {
-        let official = selection_body(Region::Cn, "model.glm-5.4", "");
-        assert_eq!(official["type"], "official");
+    fn selection_body_uses_web_native_option_id_without_type() {
+        let official = selection_body("model.glm-5.4", "");
         assert_eq!(official["optionId"], "model.glm-5.4");
-        assert_eq!(official.as_object().unwrap().len(), 2);
+        assert_eq!(official.as_object().unwrap().len(), 1);
+        assert!(official.get("type").is_none());
 
-        let custom = selection_body(Region::Cn, "custom.x", "provider-1");
-        assert!(custom.get("type").is_none());
+        let custom = selection_body("custom.x", "provider-1");
+        assert_eq!(custom["optionId"], "custom.x");
         assert_eq!(custom["providerId"], "provider-1");
-
-        let global = selection_body(Region::Global, "model.glm-5.4", "");
-        assert!(global.get("type").is_none());
-        assert_eq!(global["optionId"], "model.glm-5.4");
+        assert_eq!(custom.as_object().unwrap().len(), 2);
+        assert!(custom.get("type").is_none());
     }
 }

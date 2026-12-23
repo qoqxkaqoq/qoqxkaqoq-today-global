@@ -1,0 +1,33 @@
+Today AI brand icon notices
+============================
+
+本插件由 qoqxkaqoq 编写与维护。以下为随包图标所依据的第三方来源声明，
+按其许可要求原样保留，不属于本插件的作者署名。
+
+Icon source: HQ-YYK/magpie-plugin-today assets/icon.png (upstream reference plugin)
+Reference repository: https://github.com/HQ-YYK/magpie-plugin-today
+
+Magpie plugin MIT notice
+------------------------
+Copyright (c) 2026 HQ-YYK
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Today AI names and logos remain marks of their respective owners. These
+notices do not grant trademark rights or imply endorsement.

@@ -1,0 +1,33 @@
+[workspace]
+members = ["crates/today-core"]
+resolver = "2"
+
+[workspace.dependencies]
+agent2api-wasm-sdk = { git = "https://github.com/ProvidersPlugin/Agent2Providers.git", package = "agent2api-wasm-sdk", rev = "06f39dd8b81ffddc7bb4892c68c6e7eda00cdd4e" }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "0.10"
+
+[package]
+name = "qoqxkaqoq-today-global"
+version = "0.1.1"
+edition = "2021"
+authors = ["qoqxkaqoq"]
+license = "AGPL-3.0-only"
+description = "Today AI 国际站 provider plugin for Agent2API"
+repository = "https://github.com/qoqxkaqoq/qoqxkaqoq-today-global"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+agent2api-wasm-today-core = { path = "crates/today-core" }
+agent2api-wasm-sdk.workspace = true
+serde_json.workspace = true
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,892 @@
+//! 全部上游 HTTP 调用。请求只落在 `wasm.json` 声明的精确 origins 内。
+
+use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
+
+use crate::{account, errors, util, Region};
+
+pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+/// Today 单条 canonical 消息请求体硬限。
+pub const BODY_LIMIT: usize = 1024 * 1024;
+const REQUEST_TIMEOUT_MS: u64 = 30_000;
+
+/// 仅用于国内站「参考 CN 协议」（Android 客户端）的 User-Agent。
+pub const CN_UA: &str =
+    "Today/1.28.2 Version/1.28.2 Build/3351 Device/(Android)(arm64; Android 16) NetType/WiFi";
+/// 仅用于国内站参考 CN 协议的 Android 客户端能力声明。
+pub const CN_CLIENT_CAPS: &str = "chat.brief_card.v1,chat.qa_cardflow_single.v1,chat.health_metric_card.v1,chat.automation_card.v1,chat.follow_up_recommendations.v1,chat.message_reactions.unicode.v1,chat.browser.v1,connectors.account_management.v1";
+/// 国内站历史轮询固定取最近 16 条。
+const CN_HISTORY_LIMIT_PATH: &str = "/v2/messages?limit=16";
+
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+}
+
+pub fn headers(region: Region, token: Option<&str>, device: &str, json_body: bool) -> Value {
+    base_headers(
+        region,
+        token,
+        device,
+        json_body,
+        crate::region::CLIENT_CAPABILITIES,
+    )
+}
+
+pub fn model_headers(region: Region, token: &str, device: &str) -> Value {
+    base_headers(
+        region,
+        Some(token),
+        device,
+        false,
+        crate::region::MODEL_SERVICES_CAPABILITIES,
+    )
+}
+
+fn base_headers(
+    region: Region,
+    token: Option<&str>,
+    device: &str,
+    json_body: bool,
+    capabilities: &str,
+) -> Value {
+    let mut headers = json!({
+        "accept": "application/json",
+        "accept-language": region.accept_language(),
+        "x-app-version": crate::region::APP_VERSION,
+        "x-client-capabilities": capabilities,
+        "x-client-platform": crate::region::CLIENT_PLATFORM,
+        "x-device-id": device,
+        "x-timezone": region.timezone(),
+        "user-agent": crate::region::USER_AGENT
+    });
+    if let Some(token) = token.filter(|token| !token.is_empty()) {
+        headers["authorization"] = json!(format!("Bearer {token}"));
+    }
+    if json_body {
+        headers["content-type"] = json!("application/json");
+    }
+    headers
+}
+
+/// 国内站参考 CN 协议的请求头（Android 客户端形状）。纯函数，不含 `x-device-id`。
+pub fn android_headers(token: &str, user_id: &str, json_body: bool) -> Value {
+    let mut headers = json!({
+        "Accept": "application/json",
+        "Authorization": format!("Bearer {token}"),
+        "X-User-Id": user_id,
+        "X-Client-Platform": "android",
+        "X-Client-Capabilities": CN_CLIENT_CAPS,
+        "User-Agent": CN_UA
+    });
+    if json_body {
+        headers["Content-Type"] = json!("application/json");
+    }
+    headers
+}
+
+fn read(region: Region, response: http::Response, secrets: &[&str]) -> Result<Reply> {
+    let status = response.status;
+    let bytes = response
+        .bytes(MAX_RESPONSE)
+        .map_err(|error| errors::transport_error(error, region))?;
+    let body = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => {
+            let mut text = String::from_utf8_lossy(&bytes).to_string();
+            for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+                text = text.replace(secret, "[凭据已隐藏]");
+            }
+            json!({ "message": text.chars().take(4096).collect::<String>() })
+        }
+    };
+    Ok(Reply { status, body })
+}
+
+/// 发送请求并读取 JSON；不判断业务成功，由 `ok` 统一判定。
+pub fn request_raw(
+    region: Region,
+    method: &str,
+    url: &str,
+    headers: Value,
+    body: Option<&Value>,
+    secrets: &[&str],
+) -> Result<Reply> {
+    if let Some(body) = body {
+        if http::json_exceeds(body, BODY_LIMIT)? {
+            return Err(Error::http(
+                413,
+                format!("{} 请求正文超过 Today 单条消息 1 MiB 上限", region.label()),
+            )
+            .with_code("plugin_request_too_large"));
+        }
+    }
+    let response = http::open_timeout(method, url, headers, body, REQUEST_TIMEOUT_MS)
+        .map_err(|error| errors::transport_error(error, region))?;
+    read(region, response, secrets)
+}
+
+pub fn ok(region: Region, reply: Reply, secrets: &[&str]) -> Result<Value> {
+    if !(200..300).contains(&reply.status) || errors::business_error(&reply.body) {
+        let status = if (400..600).contains(&reply.status) {
+            reply.status
+        } else {
+            502
+        };
+        let mut error = errors::http_error(region, status, &reply.body);
+        errors::redact(&mut error, secrets);
+        return Err(error);
+    }
+    Ok(reply.body)
+}
+
+/// 面向 API 的 JSON 请求：自动附带客户端头、判定业务错误。
+pub fn request_json(
+    region: Region,
+    method: &str,
+    path: &str,
+    token: &str,
+    device: &str,
+    body: Option<&Value>,
+    model_services: bool,
+) -> Result<Value> {
+    let headers = if model_services {
+        model_headers(region, token, device)
+    } else {
+        headers(region, Some(token), device, body.is_some())
+    };
+    let reply = request_raw(region, method, &region.api(path), headers, body, &[token])?;
+    ok(region, reply, &[token])
+}
+
+pub fn get(region: Region, path: &str, token: &str, device: &str) -> Result<Value> {
+    request_json(region, "GET", path, token, device, None, false)
+}
+
+// ── 鉴权 ──────────────────────────────────────────────────────────────
+
+/// Cookie → Bearer。国内站先 web 再 auth，国际站先 auth 再 web；
+/// 401/403 继续尝试下一个地址，全部失败才判定 cookie 失效。
+pub fn exchange_token(region: Region, cookie: &str) -> Result<(String, i64)> {
+    let jar = cookie.trim();
+    if jar.is_empty() || !jar.contains('=') {
+        return Err(Error::http(400, "没有可用的会话 cookie").with_code(errors::CREDENTIAL_EXPIRED));
+    }
+    let body = json!({ "audience": region.audience(), "expiresIn": 3600 });
+    let mut last: Option<Error> = None;
+    for url in region.token_urls() {
+        let headers = json!({
+            "accept": "application/json",
+            "content-type": "application/json",
+            "accept-language": region.accept_language(),
+            "origin": region.web_base(),
+            "cookie": jar
+        });
+        let reply = match request_raw(region, "POST", &url, headers, Some(&body), &[jar]) {
+            Ok(reply) => reply,
+            Err(error) => {
+                last = Some(error);
+                continue;
+            }
+        };
+        if matches!(reply.status, 401 | 403) {
+            last = Some(
+                Error::http(401, "会话 cookie 已失效，请重新登录")
+                    .with_code(errors::CREDENTIAL_EXPIRED),
+            );
+            continue;
+        }
+        if !(200..300).contains(&reply.status) || errors::business_error(&reply.body) {
+            let mut error = errors::http_error(
+                region,
+                if (400..600).contains(&reply.status) {
+                    reply.status
+                } else {
+                    502
+                },
+                &reply.body,
+            );
+            errors::redact(&mut error, &[jar]);
+            last = Some(error);
+            continue;
+        }
+        let token = reply.body["token"]
+            .as_str()
+            .or_else(|| reply.body.pointer("/data/token").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string);
+        let Some(token) = token else {
+            last =
+                Some(Error::http(502, "Today AI 换票响应里没有 token").with_code("protocol_error"));
+            continue;
+        };
+        let expires = reply.body["expiresAt"]
+            .as_str()
+            .or_else(|| {
+                reply
+                    .body
+                    .pointer("/data/expiresAt")
+                    .and_then(Value::as_str)
+            })
+            .and_then(util::rfc3339_ms)
+            .or_else(|| util::jwt_expiry_ms(&token))
+            .unwrap_or_else(|| sdk::now() + 3_600_000);
+        return Ok((token, expires));
+    }
+    let mut error = last.unwrap_or_else(|| {
+        Error::http(401, "Today AI 换取 token 失败").with_code(errors::CREDENTIAL_EXPIRED)
+    });
+    errors::redact(&mut error, &[jar]);
+    if !errors::is_auth_failure(&error) && error.status == Some(502) {
+        return Err(error);
+    }
+    Err(Error::http(401, "Today AI 会话 cookie 已失效，请重新登录")
+        .with_code(errors::CREDENTIAL_EXPIRED))
+}
+
+fn auth_headers(region: Region) -> Value {
+    json!({
+        "accept": "application/json",
+        "content-type": "application/json",
+        "origin": region.web_base(),
+        "referer": format!("{}/login", region.web_base()),
+        "user-agent": crate::region::USER_AGENT
+    })
+}
+
+fn otp_cookie(
+    region: Region,
+    reply: &Reply,
+    response_headers: &[(String, String)],
+) -> Result<String> {
+    let mut cookie = util::cookie_from_headers(response_headers);
+    if cookie.is_empty() {
+        if let Some(token) = reply.body["token"]
+            .as_str()
+            .or_else(|| reply.body.pointer("/data/token").and_then(Value::as_str))
+            .filter(|token| !token.is_empty())
+        {
+            cookie = format!("better-auth.session_token={token}");
+        }
+    }
+    if cookie.is_empty() {
+        return Err(Error::http(
+            502,
+            format!("{} 验证码已通过，但响应里没有会话 cookie", region.label()),
+        )
+        .with_code("protocol_error"));
+    }
+    Ok(cookie)
+}
+
+/// 面向 auth 域的登录请求；返回原始 Reply 与多值响应头。
+fn auth_request(
+    region: Region,
+    path: &str,
+    body: &Value,
+    secret: &str,
+) -> Result<(Reply, Vec<(String, String)>)> {
+    let url = region.auth(path);
+    if http::json_exceeds(body, 64 * 1024)? {
+        return Err(Error::http(400, "登录请求格式无效"));
+    }
+    let response = http::open_timeout(
+        "POST",
+        &url,
+        auth_headers(region),
+        Some(body),
+        REQUEST_TIMEOUT_MS,
+    )
+    .map_err(|error| errors::transport_error(error, region))?;
+    let headers = response.headers_raw.clone();
+    let reply = read(region, response, &[secret])?;
+    Ok((reply, headers))
+}
+
+pub fn send_phone_otp(region: Region, phone: &str) -> Result<()> {
+    let (reply, _) = auth_request(
+        region,
+        "/api/auth/phone-number/send-otp",
+        &json!({ "phoneNumber": phone }),
+        phone,
+    )?;
+    if reply.status == 429 {
+        let mut error =
+            Error::http(429, "验证码发送过于频繁，请稍后再试").with_code("sms_resend_wait");
+        error.reset_at = Some(sdk::now() + 60_000);
+        return Err(error);
+    }
+    ok(region, reply, &[phone]).map(|_| ())
+}
+
+pub fn verify_phone_otp(region: Region, phone: &str, code: &str) -> Result<String> {
+    let (reply, headers) = auth_request(
+        region,
+        "/api/auth/phone-number/verify",
+        &json!({ "phoneNumber": phone, "code": code }),
+        code,
+    )?;
+    if reply.status >= 400 {
+        let mut error = errors::http_error(region, reply.status, &reply.body);
+        errors::redact(&mut error, &[phone, code]);
+        if matches!(reply.status, 400 | 401 | 403 | 422) {
+            error.code = Some("today_otp_rejected".into());
+        }
+        return Err(error);
+    }
+    otp_cookie(region, &reply, &headers)
+}
+
+pub fn send_email_otp(region: Region, email: &str) -> Result<()> {
+    let (reply, _) = auth_request(
+        region,
+        "/api/auth/email-otp/send-verification-otp",
+        &json!({ "email": email, "type": "sign-in" }),
+        email,
+    )?;
+    if reply.status == 429 {
+        let mut error =
+            Error::http(429, "验证码发送过于频繁，请稍后再试").with_code("sms_resend_wait");
+        error.reset_at = Some(sdk::now() + 60_000);
+        return Err(error);
+    }
+    ok(region, reply, &[email]).map(|_| ())
+}
+
+pub fn verify_email_otp(region: Region, email: &str, otp: &str) -> Result<String> {
+    let (reply, headers) = auth_request(
+        region,
+        "/api/auth/sign-in/email-otp",
+        &json!({ "email": email, "otp": otp }),
+        otp,
+    )?;
+    if reply.status >= 400 {
+        let mut error = errors::http_error(region, reply.status, &reply.body);
+        errors::redact(&mut error, &[email, otp]);
+        if matches!(reply.status, 400 | 401 | 403 | 422) {
+            error.code = Some("today_otp_rejected".into());
+        }
+        return Err(error);
+    }
+    otp_cookie(region, &reply, &headers)
+}
+
+// ── 账号 ──────────────────────────────────────────────────────────────
+
+pub fn me(region: Region, token: &str, device: &str) -> Result<Value> {
+    let payload = get(region, "/v1/users/me", token, device)?;
+    Ok(if payload["data"].is_object() {
+        payload["data"].clone()
+    } else {
+        payload
+    })
+}
+
+pub fn register_device(region: Region, token: &str, device: &str) -> Result<String> {
+    let body = json!({
+        "name": "Today Web",
+        "clientPlatform": crate::region::CLIENT_PLATFORM,
+        "clientType": "web-dashboard",
+        "platform": "web",
+        "version": crate::region::APP_VERSION,
+        "notificationEnabled": false,
+        "clientMachineId": device
+    });
+    let payload = request_json(
+        region,
+        "POST",
+        "/registry/devices",
+        token,
+        device,
+        Some(&body),
+        false,
+    )?;
+    payload["device"]["id"]
+        .as_str()
+        .or_else(|| payload.pointer("/data/device/id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            Error::http(502, "Today AI 设备注册响应里没有 device.id").with_code("protocol_error")
+        })
+}
+
+// ── 套餐 / 额度 / 模型档位 ────────────────────────────────────────────
+
+pub fn pricing_status(region: Region, token: &str, device: &str) -> Result<Value> {
+    let payload = get(region, "/v1/pricing/status", token, device)?;
+    let data = &payload["data"];
+    Ok(if data["status"].is_object() {
+        data["status"].clone()
+    } else {
+        data.clone()
+    })
+}
+
+pub fn pricing_resets(region: Region, token: &str, device: &str) -> Result<Value> {
+    let payload = get(region, "/v1/pricing/resets", token, device)?;
+    Ok(payload["data"].clone())
+}
+
+pub fn model_services_catalog(region: Region, token: &str, device: &str) -> Result<Value> {
+    // 国内站参考 CN 协议：Android 头 + X-User-Id 才返回与 App 一致的官方目录。
+    if region == Region::Cn {
+        let user_id = current_user_id(region)?;
+        return cn_request("GET", "/v1/model-services/catalog", token, &user_id, None);
+    }
+    request_json(
+        region,
+        "GET",
+        "/v1/model-services/catalog",
+        token,
+        device,
+        None,
+        true,
+    )
+}
+
+pub fn model_services_selection(region: Region, token: &str, device: &str) -> Result<Value> {
+    request_json(
+        region,
+        "GET",
+        "/v1/model-services/selection",
+        token,
+        device,
+        None,
+        true,
+    )
+}
+
+/// 自定义模型配置列表，最多拉 5 页。
+pub fn custom_model_configs(region: Region, token: &str, device: &str) -> Result<Vec<Value>> {
+    let mut items = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..5 {
+        let path = match &cursor {
+            Some(cursor) => format!(
+                "/v1/model-services/custom-models/configs?limit=20&cursor={}",
+                util::encode_uri_component(cursor)
+            ),
+            None => "/v1/model-services/custom-models/configs?limit=20".to_string(),
+        };
+        let payload = request_json(region, "GET", &path, token, device, None, true)?;
+        let data = payload["data"].clone();
+        if let Some(rows) = data["items"].as_array() {
+            items.extend(rows.iter().cloned());
+        }
+        let next = data["paging"]["nextCursor"].as_str().map(str::to_string);
+        if data["paging"]["hasMore"] != true {
+            break;
+        }
+        match next {
+            Some(next) if !next.is_empty() && cursor.as_deref() != Some(next.as_str()) => {
+                cursor = Some(next)
+            }
+            _ => break,
+        }
+    }
+    Ok(items)
+}
+
+/// 官方档位切换请求体。国内站官方模型（`providerId` 为空）必须声明 `type: "official"`；
+/// 其它站点与自定义 provider 维持旧形状，不猜测 custom type。
+fn selection_body(region: Region, option_id: &str, provider_id: &str) -> Value {
+    if region == Region::Cn && provider_id.is_empty() {
+        return json!({ "type": "official", "optionId": option_id });
+    }
+    let mut body = json!({ "optionId": option_id });
+    if !provider_id.is_empty() {
+        body["providerId"] = json!(provider_id);
+    }
+    body
+}
+
+/// 国内站官方档位切换：Android 头 + `{type:"official",optionId}`，`user_id` 取自账号 secret。
+fn put_selection_cn(token: &str, user_id: &str, option_id: &str) -> Result<()> {
+    let body = selection_body(Region::Cn, option_id, "");
+    cn_request(
+        "PUT",
+        "/v1/model-services/selection",
+        token,
+        user_id,
+        Some(&body),
+    )
+    .map(|_| ())
+}
+
+/// 账号 secret 里的稳定用户 id（`user_id` / `userId` / `uid`）。
+pub fn current_user_id(region: Region) -> Result<String> {
+    let record = account::current(region)?;
+    let user_id = util::text(&record["secret"], &["user_id", "userId", "uid"]);
+    if user_id.is_empty() {
+        return Err(
+            Error::http(409, "Today AI 账号缺少用户 id，无法按官方协议切换模型")
+                .with_code("identity_missing"),
+        );
+    }
+    Ok(user_id)
+}
+
+pub fn put_model_services_selection(
+    region: Region,
+    token: &str,
+    device: &str,
+    option_id: &str,
+    provider_id: &str,
+) -> Result<()> {
+    if region == Region::Cn && provider_id.is_empty() {
+        let user_id = current_user_id(region)?;
+        return put_selection_cn(token, &user_id, option_id);
+    }
+    request_json(
+        region,
+        "PUT",
+        "/v1/model-services/selection",
+        token,
+        device,
+        Some(&selection_body(region, option_id, provider_id)),
+        true,
+    )
+    .map(|_| ())
+}
+
+pub fn put_model_option(region: Region, token: &str, device: &str, option_id: &str) -> Result<()> {
+    request_json(
+        region,
+        "PUT",
+        "/v1/pricing/model-option",
+        token,
+        device,
+        Some(&json!({ "optionId": option_id })),
+        false,
+    )
+    .map(|_| ())
+}
+
+// ── 会话 ──────────────────────────────────────────────────────────────
+
+pub struct Accepted {
+    pub conversation_id: String,
+    pub task_id: String,
+}
+
+/// 追加一条 canonical 消息。`create=true` 新建任务会话，否则复用既有会话。
+#[allow(clippy::too_many_arguments)]
+pub fn append_message(
+    region: Region,
+    token: &str,
+    device: &str,
+    client_message_id: &str,
+    body: &Value,
+    create: bool,
+    conversation_id: &str,
+    task_id: &str,
+) -> Result<Accepted> {
+    let mut request = json!({ "clientMessageId": client_message_id, "body": body });
+    if create {
+        request["target"] = json!({ "type": "new_task", "surface": "task_panel" });
+    } else {
+        request["isMainChat"] = json!(false);
+        request["conversationId"] = json!(conversation_id);
+        if !task_id.is_empty() {
+            request["taskId"] = json!(task_id);
+        }
+    }
+    let payload = request_json(
+        region,
+        "POST",
+        "/v1/messages",
+        token,
+        device,
+        Some(&request),
+        false,
+    )?;
+    let message = payload["data"]["canonicalMessage"].clone();
+    let conversation_id = message["conversationId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!conversation_id.is_empty()).then(|| conversation_id.to_string()))
+        .ok_or_else(|| {
+            Error::http(502, "Today AI 未返回会话标识，无法继续轮询").with_code("protocol_error")
+        })?;
+    let task_id = message["taskId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| task_id.to_string());
+    Ok(Accepted {
+        conversation_id,
+        task_id,
+    })
+}
+
+pub struct Page {
+    pub items: Vec<Value>,
+    pub next_cursor: Option<String>,
+}
+
+/// 历史读取；`after` 游标可能含 `+`/`=`，必须 URL 转义。
+pub fn history(
+    region: Region,
+    token: &str,
+    device: &str,
+    conversation_id: &str,
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Page> {
+    let mut path = format!(
+        "/v1/conversations/messages?conversationId={}&limit={limit}",
+        util::encode_uri_component(conversation_id)
+    );
+    if let Some(after) = after.filter(|after| !after.is_empty()) {
+        path.push_str("&after=");
+        path.push_str(&util::encode_uri_component(after));
+    }
+    let payload = request_json(region, "GET", &path, token, device, None, false)?;
+    let data = payload["data"].clone();
+    let items = data["items"]
+        .as_array()
+        .or_else(|| data["messages"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let next_cursor = data["paging"]["nextCursor"]
+        .as_str()
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_string);
+    Ok(Page { items, next_cursor })
+}
+
+// ── 国内站参考 CN 协议（Android 客户端） ────────────────────────────────
+//
+// 国内站 App 走的是另一套简化协议：`POST /v1/messages` 主会话发送后，
+// 轮询 `GET /v2/messages?limit=16` 取最新 assistant 文本（上游无 SSE）。
+// 该协议只在 `Region::Cn` 生效，其它站点仍走 canonical 会话流程。
+
+/// 内部：国内站 CN 协议请求。域名只经 `Region::Cn.api`，token 只作为脱敏密钥，
+/// 响应统一交给 `ok` 判定 2xx + 业务成功。
+fn cn_request(
+    method: &str,
+    path: &str,
+    token: &str,
+    user_id: &str,
+    body: Option<&Value>,
+) -> Result<Value> {
+    let reply = request_raw(
+        Region::Cn,
+        method,
+        &Region::Cn.api(path),
+        android_headers(token, user_id, body.is_some()),
+        body,
+        &[token],
+    )?;
+    ok(Region::Cn, reply, &[token])
+}
+
+/// 主会话发送请求体：`{isMainChat:true, clientMessageId, body}`。
+fn main_request_body(client_message_id: &str, body: &Value) -> Value {
+    json!({
+        "isMainChat": true,
+        "clientMessageId": client_message_id,
+        "body": body
+    })
+}
+
+/// 国内站主会话发送；上游只回 202，不解析 conversationId。
+pub fn send_main_cn(
+    token: &str,
+    user_id: &str,
+    client_message_id: &str,
+    body: &Value,
+) -> Result<()> {
+    let request = main_request_body(client_message_id, body);
+    cn_request("POST", "/v1/messages", token, user_id, Some(&request)).map(|_| ())
+}
+
+/// 国内站历史轮询结果：`latest_created` 为观察到的最大 `createdAt`（无则沿用基线），
+/// `reply` 为基线之后最新的一条非空 assistant 文本。
+pub struct LegacyHistory {
+    pub latest_created: String,
+    pub reply: String,
+}
+
+/// 单条 history entry 的文本：`messages[].content.text` 优先，回落 `content.markdown`，多段换行连接。
+fn entry_text(entry: &Value) -> String {
+    let mut out = String::new();
+    if let Some(messages) = entry["messages"].as_array() {
+        for part in messages {
+            let content = &part["content"];
+            let text = content["text"]
+                .as_str()
+                .or_else(|| content["markdown"].as_str())
+                .unwrap_or("");
+            if !text.is_empty() {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(text);
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// 纯解析：`data[]` 里更新 `latest_created`，并挑基线之后最新的非空 assistant 文本。
+fn parse_history(payload: &Value, baseline: &str) -> LegacyHistory {
+    let rows = payload["data"].as_array().cloned().unwrap_or_default();
+    let mut latest_created = baseline.to_string();
+    let mut reply = String::new();
+    let mut best_created = String::new();
+    for entry in &rows {
+        let created = entry["createdAt"].as_str().unwrap_or("");
+        if created > latest_created.as_str() {
+            latest_created = created.to_string();
+        }
+        if entry["role"].as_str() != Some("assistant") {
+            continue;
+        }
+        if !baseline.is_empty() && created <= baseline {
+            continue;
+        }
+        let text = entry_text(entry);
+        if !text.is_empty() && created >= best_created.as_str() {
+            best_created = created.to_string();
+            reply = text;
+        }
+    }
+    LegacyHistory {
+        latest_created,
+        reply,
+    }
+}
+
+/// 国内站拉历史：`GET /v2/messages?limit=16`。
+pub fn history_cn(token: &str, user_id: &str, baseline: &str) -> Result<LegacyHistory> {
+    let payload = cn_request("GET", CN_HISTORY_LIMIT_PATH, token, user_id, None)?;
+    Ok(parse_history(&payload, baseline))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exchange_failures_only_end_in_credential_expired() {
+        let error = exchange_token(Region::Cn, "").unwrap_err();
+        assert_eq!(error.status, Some(400));
+        let error = exchange_token(Region::Cn, "not-a-cookie").unwrap_err();
+        assert_eq!(error.code.as_deref(), Some(errors::CREDENTIAL_EXPIRED));
+    }
+
+    #[test]
+    fn history_path_escapes_cursor_and_conversation() {
+        let region = Region::Cn;
+        let cursor = "a+b=c/ d";
+        let path = format!(
+            "/v1/conversations/messages?conversationId={}&limit=50&after={}",
+            util::encode_uri_component("conv/1"),
+            util::encode_uri_component(cursor)
+        );
+        assert_eq!(
+            region.api(&path),
+            "https://api.todayai.cn/v1/conversations/messages?conversationId=conv%2F1&limit=50&after=a%2Bb%3Dc%2F%20d"
+        );
+    }
+
+    #[test]
+    fn android_headers_match_the_cn_android_client_and_carry_no_device_id() {
+        let headers = android_headers("tok", "user-1", true);
+        assert_eq!(headers["Accept"], "application/json");
+        assert_eq!(headers["Authorization"], "Bearer tok");
+        assert_eq!(headers["X-User-Id"], "user-1");
+        assert_eq!(headers["X-Client-Platform"], "android");
+        assert_eq!(headers["X-Client-Capabilities"], CN_CLIENT_CAPS);
+        assert_eq!(headers["User-Agent"], CN_UA);
+        assert_eq!(headers["Content-Type"], "application/json");
+        assert!(headers.get("x-device-id").is_none());
+        assert!(headers.get("X-Device-Id").is_none());
+        let keys = headers.as_object().unwrap();
+        assert_eq!(keys.len(), 7);
+
+        let get_headers = android_headers("tok", "user-1", false);
+        assert!(get_headers.get("Content-Type").is_none());
+        assert_eq!(get_headers.as_object().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn main_request_body_has_the_exact_cn_shape() {
+        let body = json!({ "parts": [{ "id": "part_text", "type": "text", "text": "hi" }] });
+        let request = main_request_body("cm-1", &body);
+        assert_eq!(request["isMainChat"], true);
+        assert_eq!(request["clientMessageId"], "cm-1");
+        assert_eq!(request["body"], body);
+        assert_eq!(request.as_object().unwrap().len(), 3);
+        assert!(request.get("conversationId").is_none());
+        assert!(request.get("taskId").is_none());
+    }
+
+    #[test]
+    fn history_parsing_respects_baseline_role_text_and_latest() {
+        let payload = json!({ "data": [
+            {
+                "role": "assistant", "createdAt": "2026-01-01T00:00:00Z",
+                "messages": [{ "content": { "text": "too old" } }]
+            },
+            {
+                "role": "user", "createdAt": "2026-01-02T00:00:00Z",
+                "messages": [{ "content": { "text": "user text" } }]
+            },
+            {
+                "role": "assistant", "createdAt": "2026-01-03T00:00:00Z",
+                "messages": [
+                    { "content": { "text": "first" } },
+                    { "content": { "markdown": "**second**" } },
+                    { "content": {} }
+                ]
+            },
+            {
+                "role": "assistant", "createdAt": "2026-01-02T12:00:00Z",
+                "messages": [{ "content": { "text": "older" } }]
+            }
+        ]});
+        let parsed = parse_history(&payload, "2026-01-01T12:00:00Z");
+        assert_eq!(parsed.latest_created, "2026-01-03T00:00:00Z");
+        assert_eq!(parsed.reply, "first\n**second**");
+    }
+
+    #[test]
+    fn history_parsing_falls_back_to_baseline_and_skips_empty_text() {
+        let payload = json!({ "data": [
+            { "role": "assistant", "createdAt": "2026-01-01T00:00:00Z", "messages": [] },
+            { "role": "assistant", "createdAt": "2026-01-02T00:00:00Z",
+              "messages": [{ "content": { "text": "   " } }] }
+        ]});
+        let parsed = parse_history(&payload, "2026-01-01T00:00:00Z");
+        assert_eq!(parsed.reply, "");
+        assert_eq!(parsed.latest_created, "2026-01-02T00:00:00Z");
+
+        let empty = parse_history(&json!({}), "baseline");
+        assert_eq!(empty.latest_created, "baseline");
+        assert_eq!(empty.reply, "");
+    }
+
+    #[test]
+    fn official_cn_selection_body_declares_type_but_others_do_not() {
+        let official = selection_body(Region::Cn, "model.glm-5.4", "");
+        assert_eq!(official["type"], "official");
+        assert_eq!(official["optionId"], "model.glm-5.4");
+        assert_eq!(official.as_object().unwrap().len(), 2);
+
+        let custom = selection_body(Region::Cn, "custom.x", "provider-1");
+        assert!(custom.get("type").is_none());
+        assert_eq!(custom["providerId"], "provider-1");
+
+        let global = selection_body(Region::Global, "model.glm-5.4", "");
+        assert!(global.get("type").is_none());
+        assert_eq!(global["optionId"], "model.glm-5.4");
+    }
+}

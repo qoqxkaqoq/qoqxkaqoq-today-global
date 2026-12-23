@@ -123,6 +123,19 @@ impl Region {
         }
     }
 
+    /// 是否使用 `/v1/model-services/*` 目录。国际站网页端只带
+    /// `/v1/pricing/*` 档位，`/v1/model-services/*` 目前会返回 503
+    /// “Model services are temporarily unavailable”，因此国际站直连 pricing。
+    pub fn model_services_supported(self) -> bool {
+        matches!(self, Self::Cn)
+    }
+
+    /// 是否有设备注册端点（`/registry/devices`）。国际站网页端没有该端点，
+    /// `x-device-id` 用本地稳定 id 即可。
+    pub fn device_registry_supported(self) -> bool {
+        matches!(self, Self::Cn)
+    }
+
     pub fn api(&self, path: &str) -> String {
         format!("{}{path}", self.api_base())
     }
@@ -196,5 +209,13 @@ mod tests {
         assert_eq!(model["id"], "today");
         assert_eq!(model["optionId"], "");
         assert_eq!(model["supportsImages"], false);
+    }
+
+    #[test]
+    fn model_services_and_device_registry_are_cn_only() {
+        assert!(Region::Cn.model_services_supported());
+        assert!(!Region::Global.model_services_supported());
+        assert!(Region::Cn.device_registry_supported());
+        assert!(!Region::Global.device_registry_supported());
     }
 }

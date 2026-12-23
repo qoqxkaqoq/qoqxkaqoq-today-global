@@ -39,3 +39,18 @@ node scripts/verify.mjs dist/<id>-<version>-wasm32-unknown-unknown.zip
 ## 权限说明
 
 联网来源与所需宿主能力见 `wasm.json`。插件不读取本地目录，不携带 UI。
+
+## 更新记录
+
+### 0.1.2
+
+- 修复国际站对话报 502「Today AI 未返回会话标识」：today.ai 网页端新版
+  `POST /v1/messages` 把 `threadId` / `messageId` 直接放在 `data` 顶层，
+  `conversationId` 可选，旧解析只读 `data.canonicalMessage` 会误判为空。
+  现在按 `conversationId → threadId` 取会话标识，追加消息时优先沿用已知会话。
+- 修复国际站报 503「Model services are temporarily unavailable」：
+  国际站网页端只使用 `/v1/pricing/*` 档位，`/v1/model-services/*` 已不可用。
+  国际站改为直连 pricing 目录与 `PUT /v1/pricing/model-option`，不再请求
+  model-services；切档失败（除鉴权/宿主错误）不再阻断整场对话。
+- 国际站不再调用不存在的 `/registry/devices`，`x-device-id` 本地稳定生成。
+

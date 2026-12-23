@@ -424,12 +424,39 @@ pub fn pricing_status(region: Region, token: &str, device: &str) -> Result<Value
     })
 }
 
+/// `/v1/pricing/status` 里的模型档位（`modelOptions`）。
+///
+/// 常见位置是 `data.status.modelOptions`；兼容 `data.modelOptions`
+/// （`/v1/pricing/model-option` 的返回形状）与裸 `modelOptions`。
+pub fn pricing_model_options(region: Region, token: &str, device: &str) -> Result<Value> {
+    let payload = get(region, "/v1/pricing/status", token, device)?;
+    Ok(model_options_from_payload(&payload))
+}
+
+/// 纯解析：从 `/v1/pricing/status` 响应里挑出 `modelOptions`。
+pub fn model_options_from_payload(payload: &Value) -> Value {
+    let data = &payload["data"];
+    for candidate in [
+        &data["status"]["modelOptions"],
+        &data["modelOptions"],
+        &payload["modelOptions"],
+    ] {
+        if candidate.is_object() {
+            return candidate.clone();
+        }
+    }
+    Value::Null
+}
+
 pub fn pricing_resets(region: Region, token: &str, device: &str) -> Result<Value> {
     let payload = get(region, "/v1/pricing/resets", token, device)?;
     Ok(payload["data"].clone())
 }
 
 pub fn model_services_catalog(region: Region, token: &str, device: &str) -> Result<Value> {
+    if !region.model_services_supported() {
+        return Err(model_services_unsupported(region));
+    }
     // 国内站参考 CN 协议：Android 头 + X-User-Id 才返回与 App 一致的官方目录。
     if region == Region::Cn {
         let user_id = current_user_id(region)?;
@@ -447,6 +474,9 @@ pub fn model_services_catalog(region: Region, token: &str, device: &str) -> Resu
 }
 
 pub fn model_services_selection(region: Region, token: &str, device: &str) -> Result<Value> {
+    if !region.model_services_supported() {
+        return Err(model_services_unsupported(region));
+    }
     request_json(
         region,
         "GET",
@@ -458,8 +488,19 @@ pub fn model_services_selection(region: Region, token: &str, device: &str) -> Re
     )
 }
 
+fn model_services_unsupported(region: Region) -> Error {
+    Error::http(
+        501,
+        format!("{} 不提供 model-services 接口", region.label()),
+    )
+    .with_code("unsupported")
+}
+
 /// 自定义模型配置列表，最多拉 5 页。
 pub fn custom_model_configs(region: Region, token: &str, device: &str) -> Result<Vec<Value>> {
+    if !region.model_services_supported() {
+        return Ok(Vec::new());
+    }
     let mut items = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..5 {
@@ -535,6 +576,9 @@ pub fn put_model_services_selection(
     option_id: &str,
     provider_id: &str,
 ) -> Result<()> {
+    if !region.model_services_supported() {
+        return Err(model_services_unsupported(region));
+    }
     if region == Region::Cn && provider_id.is_empty() {
         let user_id = current_user_id(region)?;
         return put_selection_cn(token, &user_id, option_id);
@@ -566,6 +610,7 @@ pub fn put_model_option(region: Region, token: &str, device: &str, option_id: &s
 
 // ── 会话 ──────────────────────────────────────────────────────────────
 
+#[derive(Debug)]
 pub struct Accepted {
     pub conversation_id: String,
     pub task_id: String,
@@ -602,26 +647,59 @@ pub fn append_message(
         Some(&request),
         false,
     )?;
-    let message = payload["data"]["canonicalMessage"].clone();
-    let conversation_id = message["conversationId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .or_else(|| (!conversation_id.is_empty()).then(|| conversation_id.to_string()))
-        .ok_or_else(|| {
-            Error::http(502, "Today AI 未返回会话标识，无法继续轮询").with_code("protocol_error")
-        })?;
-    let task_id = message["taskId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| task_id.to_string());
+    accepted(&payload, conversation_id, task_id)
+}
+
+/// 从 `/v1/messages` 响应取会话与任务标识。
+///
+/// 国际站网页端新版把 `{threadId, messageId, conversationId?, taskId?}` 直接放在
+/// `data` 顶层（`conversationId` 可选、`threadId` 必有），旧版只返回
+/// `data.canonicalMessage.{conversationId, taskId}`。新建任务时已知会话为空，
+/// 按 `conversationId → threadId` 取；追加消息时优先沿用已知会话，避免把同一
+/// 会话的 thread 误当成新会话。
+pub fn accepted(payload: &Value, known_conversation: &str, known_task: &str) -> Result<Accepted> {
+    let data = &payload["data"];
+    let canonical = &data["canonicalMessage"];
+    let conversation_id = pick_text(&[
+        data["conversationId"].as_str(),
+        data["message"]["conversationId"].as_str(),
+        canonical["conversationId"].as_str(),
+        payload["conversationId"].as_str(),
+        Some(known_conversation),
+        data["threadId"].as_str(),
+        data["message"]["threadId"].as_str(),
+        canonical["threadId"].as_str(),
+        payload["threadId"].as_str(),
+    ])
+    .ok_or_else(|| {
+        Error::http(
+            502,
+            "Today AI 未返回会话标识（conversationId/threadId），无法继续轮询",
+        )
+        .with_code("protocol_error")
+    })?;
+    let task_id = pick_text(&[
+        data["taskId"].as_str(),
+        data["message"]["taskId"].as_str(),
+        canonical["taskId"].as_str(),
+        payload["taskId"].as_str(),
+        Some(known_task),
+    ])
+    .unwrap_or_default();
     Ok(Accepted {
         conversation_id,
         task_id,
     })
+}
+
+fn pick_text(values: &[Option<&str>]) -> Option<String> {
+    values
+        .iter()
+        .copied()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 pub struct Page {
@@ -872,6 +950,106 @@ mod tests {
         let empty = parse_history(&json!({}), "baseline");
         assert_eq!(empty.latest_created, "baseline");
         assert_eq!(empty.reply, "");
+    }
+
+    #[test]
+    fn model_options_parser_accepts_all_wrapper_shapes() {
+        let nested = json!({"data":{"status":{"plan":"pro","modelOptions":{
+            "selectedOptionId":"model.glm-5.3","options":[
+                {"id":"model.glm-5.3","display":{"title":"GLM 5.3"}}
+            ]
+        }}}});
+        let options = model_options_from_payload(&nested);
+        assert_eq!(options["selectedOptionId"], "model.glm-5.3");
+        assert_eq!(options["options"].as_array().unwrap().len(), 1);
+
+        let flat = json!({"data":{"modelOptions":{"selectedOptionId":"model.glm-5.3"}}});
+        assert_eq!(
+            model_options_from_payload(&flat)["selectedOptionId"],
+            "model.glm-5.3"
+        );
+
+        let bare = json!({"modelOptions":{"schemaVersion":2}});
+        assert_eq!(model_options_from_payload(&bare)["schemaVersion"], 2);
+
+        assert!(model_options_from_payload(&json!({"data":{"status":{}}}))
+            .is_null());
+    }
+
+    #[test]
+    fn accepted_reads_flat_thread_and_legacy_canonical_shapes() {
+        // 国际站新版：data 顶层只有 threadId/messageId，conversationId 可选。
+        let flat = accepted(
+            &json!({"success":true,"code":"common.ok","data":{
+                "threadId":"thread-1","messageId":"msg-1","isDuplicate":false
+            }}),
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(flat.conversation_id, "thread-1");
+        assert_eq!(flat.task_id, "");
+
+        // conversationId 优先于 threadId，taskId 可选。
+        let flat = accepted(
+            &json!({"data":{"threadId":"thread-1","conversationId":"conv-1","taskId":"task-1"}}),
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(flat.conversation_id, "conv-1");
+        assert_eq!(flat.task_id, "task-1");
+
+        // 旧版：只在 canonicalMessage 里返回。
+        let legacy = accepted(
+            &json!({"data":{"canonicalMessage":{
+                "conversationId":"conv-2","taskId":"task-2"
+            }}}),
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(legacy.conversation_id, "conv-2");
+        assert_eq!(legacy.task_id, "task-2");
+    }
+
+    #[test]
+    fn accepted_keeps_the_known_conversation_before_a_new_thread() {
+        // 追加消息时已知会话，响应只回 threadId：不能把 thread 当成新会话。
+        let reuse = accepted(
+            &json!({"data":{"threadId":"thread-9","taskId":"task-9"}}),
+            "conv-known",
+            "task-known",
+        )
+        .unwrap();
+        assert_eq!(reuse.conversation_id, "conv-known");
+        assert_eq!(reuse.task_id, "task-9");
+    }
+
+    #[test]
+    fn accepted_fails_without_any_identifier() {
+        let error = accepted(&json!({"data":{"messageId":"msg-1"}}), "", "").unwrap_err();
+        assert_eq!(error.status, Some(502));
+        assert_eq!(error.code.as_deref(), Some("protocol_error"));
+        assert!(error.message.contains("conversationId/threadId"));
+        let error = accepted(&json!({"data":null}), "", "").unwrap_err();
+        assert_eq!(error.status, Some(502));
+    }
+
+    #[test]
+    fn model_services_endpoints_reject_the_global_region() {
+        let error = model_services_catalog(Region::Global, "tok", "dev").unwrap_err();
+        assert_eq!(error.status, Some(501));
+        assert_eq!(error.code.as_deref(), Some("unsupported"));
+        let error = model_services_selection(Region::Global, "tok", "dev").unwrap_err();
+        assert_eq!(error.status, Some(501));
+        let error =
+            put_model_services_selection(Region::Global, "tok", "dev", "model.a", "").unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("unsupported"));
+        // 国际站不再拉自定义模型配置，避免无谓请求。
+        assert!(custom_model_configs(Region::Global, "tok", "dev")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

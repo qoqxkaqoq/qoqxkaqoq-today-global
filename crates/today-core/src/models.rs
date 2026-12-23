@@ -246,7 +246,12 @@ pub fn from_status(payload: &Value) -> Option<Catalog> {
 }
 
 fn from_status_with_context(payload: &Value, context_window: i64) -> Option<Catalog> {
-    let options = &payload["modelOptions"];
+    // 既接受整份 pricing/status（`modelOptions` 在里面），也直接接受 modelOptions。
+    let options = if payload["modelOptions"].is_object() {
+        &payload["modelOptions"]
+    } else {
+        payload
+    };
     if !options.is_object() {
         return None;
     }
@@ -330,9 +335,13 @@ fn remembered(region: Region) -> Value {
 
 pub fn selected(region: Region) -> (String, &'static str) {
     let saved = remembered(region);
-    let source = match saved["source"].as_str() {
-        Some("pricing") => "pricing",
-        _ => "model-services",
+    let source = if region.model_services_supported() {
+        match saved["source"].as_str() {
+            Some("pricing") => "pricing",
+            _ => "model-services",
+        }
+    } else {
+        "pricing"
     };
     (saved["selected"].as_str().unwrap_or("").to_string(), source)
 }
@@ -354,6 +363,11 @@ pub fn device(region: Region, token: &str) -> Result<String> {
     } else {
         fallback
     };
+    // 国际站没有 `/registry/devices`：`x-device-id` 只需稳定，本地生成即可，
+    // 避免每次对话都白发一个必然 404 的注册请求。
+    if !region.device_registry_supported() {
+        return Ok(machine);
+    }
     match http::register_device(region, token, &machine) {
         Ok(id) => {
             let snapshot = state::get(Scope::Account, &device_key(region), 1)?;
@@ -380,6 +394,16 @@ fn load_with_context(
     device: &str,
     context_window: i64,
 ) -> Result<Catalog> {
+    let from_pricing = || -> Result<Catalog> {
+        let options = http::pricing_model_options(region, token, device)?;
+        from_status_with_context(&options, context_window).ok_or_else(|| {
+            Error::http(502, "Today AI 模型目录为空").with_code("protocol_error")
+        })
+    };
+    // 国际站没有 model-services 目录（该端点目前返回 503），直接走 pricing。
+    if !region.model_services_supported() {
+        return from_pricing();
+    }
     let custom = http::custom_model_configs(region, token, device).unwrap_or_default();
     let v2 = http::model_services_catalog(region, token, device).map(|catalog| {
         let selection =
@@ -388,20 +412,10 @@ fn load_with_context(
     });
     match v2 {
         Ok(Some(catalog)) => Ok(catalog),
-        Ok(None) => {
-            let status = http::pricing_status(region, token, device)?;
-            from_status_with_context(&status, context_window).ok_or_else(|| {
-                Error::http(502, "Today AI 模型目录为空").with_code("protocol_error")
-            })
-        }
+        Ok(None) => from_pricing(),
         Err(error) if errors::is_auth_failure(&error) => Err(error),
         Err(error) if errors::host_failure(&error) => Err(error),
-        Err(_) => {
-            let status = http::pricing_status(region, token, device)?;
-            from_status_with_context(&status, context_window).ok_or_else(|| {
-                Error::http(502, "Today AI 模型目录为空").with_code("protocol_error")
-            })
-        }
+        Err(_) => from_pricing(),
     }
 }
 
@@ -567,12 +581,17 @@ pub fn select(
     if selected_id == option_id {
         return Ok(());
     }
-    let result = if source == "pricing" {
-        http::put_model_option(region, token, device, option_id).or_else(|error| {
-            fallback_status(error, &|| {
-                http::put_model_services_selection(region, token, device, option_id, provider_id)
+    let result = if source == "pricing" || !region.model_services_supported() {
+        if provider_id.is_empty() {
+            http::put_model_option(region, token, device, option_id).or_else(|error| {
+                fallback_status(error, &|| {
+                    http::put_model_services_selection(region, token, device, option_id, provider_id)
+                })
             })
-        })
+        } else {
+            // pricing 档位不接受自定义 provider：跳过切换，沿用账号当前档位。
+            Ok(())
+        }
     } else {
         http::put_model_services_selection(region, token, device, option_id, provider_id).or_else(
             |error| {
@@ -582,7 +601,14 @@ pub fn select(
             },
         )
     };
-    result?;
+    // 切档是账号级尽力而为：鉴权/宿主错误照常失败，其它（含上游 503）
+    // 只记录到返回值，不阻断整场对话。
+    if let Err(error) = result {
+        if errors::is_auth_failure(&error) || errors::host_failure(&error) {
+            return Err(error);
+        }
+        return Ok(());
+    }
     let saved = remembered(region);
     let snapshot = state::get(Scope::Account, &selection_key(region), 1)?;
     let mut value = saved;
@@ -669,6 +695,21 @@ mod tests {
         let catalog = from_status(&status).unwrap();
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.models[0]["name"], "A（fast）");
+    }
+
+    #[test]
+    fn v2_pricing_catalog_uses_the_selected_option_when_options_are_null() {
+        // 国际站 schemaVersion 2：options 固定为 null，只能用 selectedOptionId。
+        let status = json!({"schemaVersion":2,"selectedOptionId":"model.glm-5.3","options":null});
+        let catalog = from_status(&status).unwrap();
+        assert_eq!(catalog.source, "pricing");
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0]["optionId"], "model.glm-5.3");
+        assert_eq!(catalog.selected, "model.glm-5.3");
+        assert!(from_status(
+            &json!({"schemaVersion":2,"selectedOptionId":null,"options":null})
+        )
+        .is_none());
     }
 
     #[test]
